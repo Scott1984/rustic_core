@@ -144,12 +144,18 @@ pub(crate) fn repair_index<S: Open>(
     check_removals(max_remove, &plan.missing, &[])?;
 
     let to_read = plan.to_read.len();
-    let headers = read_pack_headers(repo, plan.to_read)?;
+    // In dry-run mode, don't warm up as this may be costly (e.g. restoring from archive storage)
+    let headers = read_pack_headers(repo, plan.to_read, !dry_run)?;
     check_hot_invalid(&headers.hot_invalid)?;
     let unreadable = headers.unreadable.len();
 
     let mut new_packs = headers.packs;
-    handle_unreadable(headers.unreadable, opts.skip_unreadable, &mut new_packs)?;
+    handle_unreadable(
+        headers.unreadable,
+        opts.skip_unreadable,
+        dry_run,
+        &mut new_packs,
+    )?;
     if !headers.invalid.is_empty() {
         warn!(
             "found {} pack(s) in the index with invalid header: {}",
@@ -244,16 +250,24 @@ fn check_removals(max_remove: usize, missing: &[PackId], invalid: &[PackId]) -> 
 
 /// Abort if there are unreadable packs, unless `skip_unreadable` is set. Then keep the existing
 /// index entries of the unreadable packs.
+///
+/// In dry-run mode, packs are not warmed up, so unreadable packs are only reported.
 fn handle_unreadable(
     unreadable: Vec<PackToRead>,
     skip_unreadable: bool,
+    dry_run: bool,
     new_packs: &mut Vec<IndexPack>,
 ) -> RusticResult<()> {
     if unreadable.is_empty() {
         return Ok(());
     }
     let ids = format_ids(unreadable.iter().map(|pack| &pack.id));
-    if !skip_unreadable {
+    if dry_run && !skip_unreadable {
+        warn!(
+            "The headers of {} pack(s) could not be read: {ids}. Packs are not warmed up in dry-run mode, so packs in cold or archive storage may only be readable after warming them up. Without dry-run, these packs are warmed up and repairing the index aborts if they still cannot be read (unless `--skip-unreadable` is used). The following assumes that their index entries are kept.",
+            unreadable.len()
+        );
+    } else if !skip_unreadable {
         return Err(RusticError::new(
             ErrorKind::Backend,
             "The headers of `{count}` pack(s) could not be read: {ids}. The repository has NOT been modified. If these packs are in cold or archive storage, warm them up first (e.g. using `--warm-up-command` and `--warm-up-wait-command`) and retry. Use `--skip-unreadable` to keep the current index entries of these packs and continue.",
@@ -325,7 +339,7 @@ impl ReadHeaders {
     }
 }
 
-/// Warm up the packs to read from the cold part, read the headers of the given packs and classify the results
+/// Warm up the packs to read from the cold part (if `warm_up` is set), read the headers of the given packs and classify the results
 ///
 /// Packs to be read from the hot part of a hot/cold repository are read directly from the hot
 /// backend (bypassing the local cache). If this fails, they are read from the cold part. If the
@@ -334,6 +348,7 @@ impl ReadHeaders {
 fn read_pack_headers<S: Open>(
     repo: &Repository<S>,
     packs: Vec<PackToRead>,
+    warm_up: bool,
 ) -> RusticResult<ReadHeaders> {
     let be = repo.dbe();
     let be_hot = repo
@@ -342,14 +357,16 @@ fn read_pack_headers<S: Open>(
         .map(|be_hot| DecryptBackend::new(be_hot.clone(), *be.key()));
 
     // only packs read from the cold part need to be warmed up
-    repo.warm_up_wait(
-        packs
-            .iter()
-            .filter(|pack| !pack.hot)
-            .map(|pack| pack.id)
-            .collect::<Vec<_>>()
-            .into_iter(),
-    )?;
+    if warm_up {
+        repo.warm_up_wait(
+            packs
+                .iter()
+                .filter(|pack| !pack.hot)
+                .map(|pack| pack.id)
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )?;
+    }
 
     let p = repo.progress_counter("reading pack headers");
     p.set_length(packs.len().try_into().map_err(|err| {
@@ -388,13 +405,15 @@ fn read_pack_headers<S: Open>(
     p.finish();
 
     if !retry_cold.is_empty() {
-        repo.warm_up_wait(
-            retry_cold
-                .iter()
-                .map(|(pack, _)| pack.id)
-                .collect::<Vec<_>>()
-                .into_iter(),
-        )?;
+        if warm_up {
+            repo.warm_up_wait(
+                retry_cold
+                    .iter()
+                    .map(|(pack, _)| pack.id)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )?;
+        }
         let p = repo.progress_counter("reading pack headers from cold part");
         p.set_length(retry_cold.len() as u64);
         for (pack, hot_err) in retry_cold {
@@ -814,7 +833,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     }
     p.finish();
 
-    let headers = read_pack_headers(repo, checker.into_plan().to_read)?;
+    let headers = read_pack_headers(repo, checker.into_plan().to_read, true)?;
     if let Some(err) = headers.first_error {
         return Err(err);
     }

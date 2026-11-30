@@ -259,20 +259,37 @@ fn hot_cold_with_size_mismatch(source: &TestSource) -> Result<(TestRepo, Id)> {
 }
 
 #[rstest]
-fn repair_index_aborts_if_pack_is_not_warm(
-    tar_gz_testdata: Result<TestSource>,
-    #[values(true, false)] dry_run: bool,
-) -> Result<()> {
+fn repair_index_aborts_if_pack_is_not_warm(tar_gz_testdata: Result<TestSource>) -> Result<()> {
     let source = tar_gz_testdata?;
-    let (repo, _) = hot_cold_with_size_mismatch(&source)?;
+    let (repo, pack) = hot_cold_with_size_mismatch(&source)?;
     let state = repo.index_state()?;
 
     let err = repo
         .repo
-        .repair_index(&RepairIndexOptions::default(), dry_run)
+        .repair_index(&RepairIndexOptions::default(), false)
         .unwrap_err();
     assert!(err.to_string().contains("--skip-unreadable"), "{err}");
     assert_eq!(repo.index_state()?, state);
+    // the pack was warmed up (but is still not readable)
+    assert!(repo.cold.warm_up_requests(FileType::Pack).contains(&pack));
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_dry_run_does_not_warm_up(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] read_all: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let (repo, _) = hot_cold_with_size_mismatch(&source)?;
+    let state = repo.index_state()?;
+    repo.cold.clear_requests();
+
+    // unreadable packs are only reported in dry-run mode
+    repo.repo
+        .repair_index(&RepairIndexOptions::default().read_all(read_all), true)?;
+    assert_eq!(repo.index_state()?, state);
+    assert!(repo.cold.warm_up_requests(FileType::Pack).is_empty());
     Ok(())
 }
 
@@ -297,11 +314,11 @@ fn repair_index_read_all_aborts_if_not_warm(tar_gz_testdata: Result<TestSource>)
     let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
     let state = repo.index_state()?;
 
-    assert!(
-        repo.repo
-            .repair_index(&RepairIndexOptions::default().read_all(true), false)
-            .is_err()
-    );
+    let err = repo
+        .repo
+        .repair_index(&RepairIndexOptions::default().read_all(true), false)
+        .unwrap_err();
+    assert!(err.to_string().contains("--skip-unreadable"), "{err}");
     assert_eq!(repo.index_state()?, state);
     Ok(())
 }
@@ -317,11 +334,11 @@ fn repair_index_aborts_on_read_error(tar_gz_testdata: Result<TestSource>) -> Res
     repo.cold.fail_reads_of(FileType::Pack, &pack);
     let state = repo.index_state()?;
 
-    assert!(
-        repo.repo
-            .repair_index(&RepairIndexOptions::default(), false)
-            .is_err()
-    );
+    let err = repo
+        .repo
+        .repair_index(&RepairIndexOptions::default(), false)
+        .unwrap_err();
+    assert!(err.to_string().contains("--skip-unreadable"), "{err}");
     assert_eq!(repo.index_state()?, state);
     Ok(())
 }
