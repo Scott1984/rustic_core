@@ -897,14 +897,14 @@ pub enum CheckError {
     PackNotReferenced { id: Id },
     /// hot pack {id} not referenced in index. Can be a parallel or interrupted backup job and needs no repair (note that prune does not remove it from the hot part). If check also reports trees missing in the index, this pack may contain them: Copy it to the cold part if it is missing there, then run 'rustic repair index' to add it to the index.
     HotPackNotReferenced { id: PackId },
-    /// pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. Check the pack (e.g. using the tools of your storage provider). To repair: 'rustic repair index' re-reads the pack header (packs in cold storage need to be warmed up first) and removes the pack from the index if the header is invalid.
+    /// pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. Check the pack (e.g. using the tools of your storage provider). To repair: 'rustic repair index' re-reads the pack header (packs in cold storage need to be warmed up first) and removes the pack from the index if the header is invalid (then run backup again to re-add data which still exists in the backup sources).
     PackSizeMismatchIndex {
         id: Id,
         mark: IndexMarkType,
         index_size: u32,
         size: u32,
     },
-    /// hot pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. This needs manual checking: Compare it with the copy in the cold part (e.g. using the tools of your storage provider) and replace the wrong copy by the correct one. Don't use 'rustic init --hot-only' for this: If the sizes of both copies differ, it replaces the copy in the cold part by the copy in the hot part.
+    /// hot pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. If check reports no other problem for this pack, only the copy in the hot part is wrong: Keep a copy of it, remove it from the hot part and copy the pack from the cold part (e.g. using 'rustic init --hot-only'; the pack needs to be warmed up). If both copies have the same size, 'rustic repair index' re-reads the pack header from the hot part. Otherwise, compare both copies manually. Don't use 'rustic init --hot-only' while the sizes of both copies differ: It replaces the copy in the cold part by the copy in the hot part.
     HotPackSizeMismatchIndex {
         id: Id,
         mark: IndexMarkType,

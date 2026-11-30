@@ -272,6 +272,7 @@ fn check_pack_size_mismatch(
     assert_no_plain_repair_index(&findings);
     let msg = finding(&findings, "PackSizeMismatchIndex", &pack);
     assert!(msg.contains("re-reads the pack header"), "{msg}");
+    assert!(msg.contains("run backup again"), "{msg}");
     Ok(())
 }
 
@@ -287,8 +288,21 @@ fn check_hot_pack_size_mismatch(tar_gz_testdata: Result<TestSource>) -> Result<(
     let findings = check_messages(&repo)?;
     assert_no_plain_repair_index(&findings);
     let msg = finding(&findings, "HotPackSizeMismatchIndex", &pack);
-    assert!(msg.contains("manual checking"), "{msg}");
-    assert!(msg.contains("Don't use 'rustic init --hot-only'"), "{msg}");
+    // only the copy in the hot part is wrong: replace it by the copy in the cold part
+    assert!(
+        msg.contains("only the copy in the hot part is wrong"),
+        "{msg}"
+    );
+    assert!(msg.contains("copy the pack from the cold part"), "{msg}");
+    // both copies have the same size: the index entry is wrong
+    assert!(
+        msg.contains("If both copies have the same size, 'rustic repair index' re-reads"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("Don't use 'rustic init --hot-only' while the sizes of both copies differ"),
+        "{msg}"
+    );
 
     Ok(())
 }
