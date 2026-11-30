@@ -554,6 +554,8 @@ pub struct PrunePlan {
     /// some options used to decide about the ``pack_to_do``s for packs
     pack_sizer: BlobTypeMap<PackSizer>,
     opts: PruneOptions,
+    /// Whether the repository is a hot/cold repository (only used for error messages)
+    hot_cold: bool,
 }
 
 impl PrunePlan {
@@ -564,12 +566,14 @@ impl PrunePlan {
     /// * `used_ids` - The ids of the blobs which are used
     /// * `existing_packs` - The ids of the existing packs
     /// * `index_files` - The index files
+    /// * `hot_cold` - Whether the repository is a hot/cold repository
     fn new(
         used_ids: BTreeMap<BlobId, u8>,
         existing_packs: BTreeMap<PackId, u32>,
         index_files: Vec<(IndexId, IndexFile)>,
         opts: PruneOptions,
         pack_sizer: BlobTypeMap<PackSizer>,
+        hot_cold: bool,
     ) -> Self {
         let mut index_packs = Vec::new();
         let mut index_files: Vec<_> = index_files
@@ -623,6 +627,7 @@ impl PrunePlan {
             stats: PruneStats::default(),
             pack_sizer,
             opts,
+            hot_cold,
         }
     }
 
@@ -695,7 +700,14 @@ impl PrunePlan {
         let pack_sizer =
             total_size.map(|tpe, size| PackSizer::from_config(repo.config(), tpe, size));
 
-        let mut pruner = Self::new(used_ids, existing_packs, index_files, opts, pack_sizer);
+        let mut pruner = Self::new(
+            used_ids,
+            existing_packs,
+            index_files,
+            opts,
+            pack_sizer,
+            repo.be_hot.is_some(),
+        );
         pruner.count_used_blobs();
         pruner.check()?;
         pruner.decide_packs();
@@ -724,15 +736,14 @@ impl PrunePlan {
     ///
     /// * If a blob is missing
     fn check(&self) -> RusticResult<()> {
-        for (id, count) in &self.used_ids {
-            if *count == 0 {
-                return Err(RusticError::new(
-                    ErrorKind::Internal,
-                    "Blob ID `{blob_id}` is missing in index files.",
-                )
-                .attach_context("blob_id", id.to_string())
-                .ask_report());
-            }
+        let mut missing = self.used_ids.iter().filter(|(_, count)| **count == 0);
+        if let Some((id, _)) = missing.next() {
+            return Err(RusticError::new(
+                ErrorKind::Repository,
+                "Blob ID `{blob_id}` is missing in index files (`{count}` blob(s) used by snapshots are missing in total). The repository has NOT been modified. Usually, packs were removed from the index (e.g. by `rustic repair index`) while snapshots still reference their blobs, e.g. because `rustic repair snapshots` was run without `--delete`, which keeps the original snapshots. Run `rustic check` to find the affected snapshots and files. If the source files still exist, run backup again: This re-adds the missing blobs, which also repairs older snapshots referencing them. Otherwise, remove the defect snapshots: Verify the snapshots saved by `rustic repair snapshots` and remove the original snapshots using `rustic forget`, or run `rustic repair snapshots --delete`. Note that `rustic repair snapshots` treats blobs as missing which are only contained in packs marked for deletion or recovery by prune. If `rustic check` reports packs not referenced in the index, index files may have been lost; `rustic repair index` adds these packs to the index again.",
+            )
+            .attach_context("blob_id", id.to_string())
+            .attach_context("count", (missing.count() + 1).to_string()));
         }
 
         Ok(())
@@ -972,16 +983,19 @@ impl PrunePlan {
                 match existing_size {
                     Some(size) if size == pack.size => Ok(()), // size is ok => continue
                     Some(size) => Err(RusticError::new(
-                        ErrorKind::Internal,
-                        "Pack size `{size_in_pack_real}` of id `{pack_id}` does not match the expected size `{size_in_index_expected}` in the index file. ",
+                        ErrorKind::Repository,
+                        "Pack size `{size_in_pack_real}` of id `{pack_id}` does not match the expected size `{size_in_index_expected}` in the index file. The repository has NOT been modified.",
                     )
                     .attach_context("pack_id", pack.id.to_string())
                     .attach_context("size_in_index_expected", pack.size.to_string())
                     .attach_context("size_in_pack_real", size.to_string())
-                    .ask_report()),
-                    None => Err(RusticError::new(ErrorKind::Internal, "Pack `{pack_id}` does not exist.")
-                        .attach_context("pack_id", pack.id.to_string())
-                        .ask_report()),
+                    .append_guidance_line(pack_size_mismatch_guidance(pack.blob_type, self.hot_cold))),
+                    None => Err(RusticError::new(
+                        ErrorKind::Repository,
+                        "Pack `{pack_id}` does not exist. The repository has NOT been modified.",
+                    )
+                    .attach_context("pack_id", pack.id.to_string())
+                    .append_guidance_line(missing_pack_guidance(pack.blob_type, self.hot_cold))),
                 }
             };
 
@@ -1062,6 +1076,24 @@ impl PrunePlan {
             .filter(|pack| pack.to_do == PackToDo::Repack)
             .map(|pack| pack.id)
             .collect()
+    }
+}
+
+/// Guidance for a pack which is contained in the index, but does not exist
+fn missing_pack_guidance(blob_type: BlobType, hot_cold: bool) -> &'static str {
+    if hot_cold && blob_type == BlobType::Tree {
+        "This is a tree pack in a hot/cold repository, so it is missing in the cold part, but the hot part may still contain a copy. Run `rustic check` before repairing anything: If it reports that the pack is only present in the hot part, copy it from the hot to the cold part (e.g. using `rustic init --hot-only`) and retry."
+    } else {
+        "Packs can wrongly appear to be missing, e.g. if listing the repository was incomplete or a wrong repository location is used. Check that the pack is really missing, e.g. using the tools of your storage provider. If it is lost, remove it from the index using `rustic repair index` (try `--dry-run` first), then run backup again for the affected sources: This can re-add lost data which still exists in the backup sources. Afterwards, `rustic check` shows which snapshots still reference lost data."
+    }
+}
+
+/// Guidance for a pack whose size does not match the size computed from the index
+fn pack_size_mismatch_guidance(blob_type: BlobType, hot_cold: bool) -> &'static str {
+    if hot_cold && blob_type == BlobType::Tree {
+        "This is a tree pack in a hot/cold repository, so this is the size of the copy in the cold part. Run `rustic check` to compare it with the copy in the hot part. If only the copy in the cold part has a wrong size, replace it by the copy in the hot part, e.g. using the tools of your storage provider (`rustic init --hot-only` does not handle packs with different sizes correctly). If both copies have the same size, `rustic repair index` re-reads the pack header from the hot part."
+    } else {
+        "Check the pack, e.g. using the tools of your storage provider. `rustic repair index` re-reads the pack header (packs in cold storage need to be warmed up first): It corrects the index entry if the header is valid and removes the pack from the index otherwise. In the latter case, run backup again for the affected sources to re-add lost data which still exists in the backup sources."
     }
 }
 

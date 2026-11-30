@@ -23,7 +23,7 @@ use tempfile::tempdir;
 
 use super::{TestSource, tar_gz_testdata};
 
-type Repo = Repository<IndexedIdsStatus>;
+pub(super) type Repo = Repository<IndexedIdsStatus>;
 
 /// The content of an index entry which is relevant for these tests
 #[derive(Debug, Clone, PartialEq)]
@@ -43,10 +43,10 @@ struct IndexState {
     entries: BTreeMap<PackId, Vec<Entry>>,
 }
 
-struct TestRepo {
-    repo: Repo,
-    cold: Arc<InMemoryBackend>,
-    hot: Option<Arc<InMemoryBackend>>,
+pub(super) struct TestRepo {
+    pub(super) repo: Repo,
+    pub(super) cold: Arc<InMemoryBackend>,
+    pub(super) hot: Option<Arc<InMemoryBackend>>,
 }
 
 impl TestRepo {
@@ -54,7 +54,7 @@ impl TestRepo {
     ///
     /// For hot/cold repositories, `cold` is the cold backend; the hot backend is a normal
     /// `InMemoryBackend`.
-    fn new(source: &TestSource, cold: InMemoryBackend, hot_cold: bool) -> Result<Self> {
+    pub(super) fn new(source: &TestSource, cold: InMemoryBackend, hot_cold: bool) -> Result<Self> {
         Self::with_options(
             source,
             cold,
@@ -124,30 +124,30 @@ impl TestRepo {
         })
     }
 
-    fn hot(&self) -> &InMemoryBackend {
+    pub(super) fn hot(&self) -> &InMemoryBackend {
         self.hot.as_ref().expect("hot/cold repository")
     }
 
     /// The ids of all tree packs, i.e. the packs in the hot repository
-    fn tree_packs(&self) -> Result<BTreeSet<Id>> {
+    pub(super) fn tree_packs(&self) -> Result<BTreeSet<Id>> {
         Ok(self.hot().list(FileType::Pack)?.into_iter().collect())
     }
 
     /// The ids of all data packs, i.e. the packs only in the cold repository
-    fn data_packs(&self) -> Result<BTreeSet<Id>> {
+    pub(super) fn data_packs(&self) -> Result<BTreeSet<Id>> {
         let tree_packs = self.tree_packs()?;
         Ok(self.packs()?.difference(&tree_packs).copied().collect())
     }
 
     /// Replace the content of the given pack in the given backend
-    fn replace_pack(be: &InMemoryBackend, id: &Id, content: Vec<u8>) -> Result<()> {
+    pub(super) fn replace_pack(be: &InMemoryBackend, id: &Id, content: Vec<u8>) -> Result<()> {
         be.remove(FileType::Pack, id, false)?;
         be.write_bytes(FileType::Pack, id, false, content.into())?;
         Ok(())
     }
 
     /// All pack ids in the cold repository
-    fn packs(&self) -> Result<BTreeSet<Id>> {
+    pub(super) fn packs(&self) -> Result<BTreeSet<Id>> {
         Ok(self.cold.list(FileType::Pack)?.into_iter().collect())
     }
 
