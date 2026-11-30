@@ -1,5 +1,6 @@
 //! `repair` index subcommand
 use derive_setters::Setters;
+use jiff::Timestamp;
 use log::{debug, info, warn};
 
 use std::{
@@ -16,7 +17,7 @@ use crate::{
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
     repofile::{
         IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef,
-        indexfile::IndexMarkType,
+        indexfile::{IndexMarkType, duplicate_precedence},
         packfile::{PackHeaderReadError, PackId},
     },
     repository::{Open, Repository},
@@ -99,6 +100,16 @@ pub(crate) fn repair_index<S: Open>(
     p.finish();
 
     let mut checker = PackChecker::new(repo, true)?;
+
+    // Find the entries to keep for packs contained in multiple index files. This needs to read the
+    // index twice, but avoids keeping the whole index in memory.
+    let mut duplicates = DuplicateFinder::default();
+    let p = repo.progress_counter("finding duplicate index entries...");
+    for index in be.stream_list::<IndexFile>(index_ids.clone(), &p)? {
+        duplicates.add(&index?.1);
+    }
+    p.finish();
+    checker.duplicate_entries = duplicates.into_duplicate_entries();
 
     // First compute the complete plan and read all needed pack headers; only modify the
     // repository after everything has been read successfully.
@@ -383,6 +394,73 @@ struct BlockedPack {
     reason: &'static str,
 }
 
+/// The entry to keep for a pack contained multiple times in the index
+#[derive(Debug)]
+struct DuplicateEntry {
+    /// The precedence of the entry to keep, see [`duplicate_precedence`]
+    precedence: (IndexMarkType, Option<Timestamp>),
+    /// Whether the entry to keep was already found
+    taken: bool,
+}
+
+/// Finds the entries to keep for packs contained multiple times in the index
+///
+/// This is independent of the order in which the index files are read and uses the same
+/// precedence as `prune`.
+#[derive(Debug, Default)]
+struct DuplicateFinder {
+    /// The best precedence and the number of entries for each pack
+    packs: HashMap<PackId, ((IndexMarkType, Option<Timestamp>), usize)>,
+}
+
+impl DuplicateFinder {
+    fn add(&mut self, index: &IndexFile) {
+        let entries = index
+            .packs
+            .iter()
+            .map(|p| (p, IndexMarkType::None))
+            .chain(
+                index
+                    .packs_to_delete
+                    .iter()
+                    .map(|p| (p, IndexMarkType::Delete)),
+            )
+            .chain(
+                index
+                    .packs_to_recover
+                    .iter()
+                    .map(|p| (p, IndexMarkType::Recover)),
+            );
+        for (p, mark) in entries {
+            let precedence = duplicate_precedence(mark, p.time);
+            _ = self
+                .packs
+                .entry(p.id)
+                .and_modify(|(best, count)| {
+                    *best = (*best).min(precedence);
+                    *count += 1;
+                })
+                .or_insert((precedence, 1));
+        }
+    }
+
+    fn into_duplicate_entries(self) -> HashMap<PackId, DuplicateEntry> {
+        self.packs
+            .into_iter()
+            .filter(|(_, (_, count))| *count > 1)
+            .map(|(id, (precedence, _))| {
+                (
+                    id,
+                    DuplicateEntry {
+                        precedence,
+                        taken: false,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
 struct PackChecker {
     /// The packs (in the cold part for hot/cold repositories) and their sizes; packs found in the
     /// index are removed
@@ -394,6 +472,9 @@ struct PackChecker {
     block_hot_cold: bool,
     /// The packs found in the index
     seen: HashSet<PackId>,
+    /// For packs contained multiple times in the index: the precedence of the entry to keep and
+    /// whether it was already taken. If not given, the first entry found is kept.
+    duplicate_entries: HashMap<PackId, DuplicateEntry>,
     packs_to_read: Vec<PackToRead>,
     blocked: Vec<BlockedPack>,
     /// The packs contained in the index, but missing in the repository
@@ -442,6 +523,7 @@ impl PackChecker {
             hot_packs,
             block_hot_cold,
             seen: HashSet::new(),
+            duplicate_entries: HashMap::new(),
             packs_to_read: Vec::new(),
             blocked: Vec::new(),
             missing: Vec::new(),
@@ -494,6 +576,16 @@ impl PackChecker {
         for p in indexfile.all_packs() {
             let index_size = p.pack_size();
             let id = p.id;
+            if let Some(dup) = self.duplicate_entries.get_mut(&id) {
+                if dup.taken || dup.precedence != duplicate_precedence(p.mark, p.time) {
+                    // another entry of this pack takes precedence => remove from index!
+                    debug!("removing duplicate pack {id} from index");
+                    self.duplicates += 1;
+                    changed = true;
+                    continue;
+                }
+                dup.taken = true;
+            }
             if !self.seen.insert(id) {
                 // this pack was already indexed in another index file => remove from index!
                 debug!("removing duplicate pack {id} from index");
@@ -602,4 +694,96 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     collector.extend(index_packs);
     Ok(GlobalIndex::new_from_index(collector.into_index()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use rstest::rstest;
+
+    fn pack_checker(packs: &[(PackId, u32)]) -> PackChecker {
+        PackChecker {
+            packs: packs.iter().copied().collect(),
+            hot_packs: None,
+            block_hot_cold: true,
+            seen: HashSet::new(),
+            duplicate_entries: HashMap::new(),
+            packs_to_read: Vec::new(),
+            blocked: Vec::new(),
+            missing: Vec::new(),
+            duplicates: 0,
+        }
+    }
+
+    fn index_file(id: PackId, mark: IndexMarkType, time: Option<i64>) -> IndexFile {
+        let mut index = IndexFile::default();
+        index.add(IndexPack {
+            id,
+            time: time.map(|t| Timestamp::from_second(t).unwrap()),
+            mark,
+            ..Default::default()
+        });
+        index
+    }
+
+    /// returns the mark and time of the entries kept in the given index files
+    fn kept(indexes: &[IndexFile]) -> Vec<(IndexMarkType, Option<i64>)> {
+        indexes
+            .iter()
+            .cloned()
+            .flat_map(IndexFile::all_packs)
+            .map(|p| (p.mark, p.time.map(Timestamp::as_second)))
+            .collect()
+    }
+
+    #[rstest]
+    #[case((IndexMarkType::None, Some(2)), (IndexMarkType::Delete, Some(1)), (IndexMarkType::None, Some(2)))]
+    #[case((IndexMarkType::Recover, Some(2)), (IndexMarkType::None, Some(1)), (IndexMarkType::Recover, Some(2)))]
+    #[case((IndexMarkType::Recover, Some(2)), (IndexMarkType::Delete, Some(1)), (IndexMarkType::Recover, Some(2)))]
+    #[case((IndexMarkType::None, Some(2)), (IndexMarkType::None, Some(1)), (IndexMarkType::None, Some(1)))]
+    #[case((IndexMarkType::Delete, Some(2)), (IndexMarkType::Delete, Some(1)), (IndexMarkType::Delete, Some(1)))]
+    #[case((IndexMarkType::None, Some(1)), (IndexMarkType::None, None), (IndexMarkType::None, None))]
+    fn duplicates_are_resolved_independent_of_order(
+        #[case] first: (IndexMarkType, Option<i64>),
+        #[case] second: (IndexMarkType, Option<i64>),
+        #[case] expected: (IndexMarkType, Option<i64>),
+        #[values(false, true)] reversed: bool,
+        #[values(false, true)] read_all: bool,
+    ) {
+        let id = PackId::default();
+        let size = IndexPack::default().pack_size();
+        let mut indexes = vec![
+            index_file(id, first.0, first.1),
+            index_file(id, second.0, second.1),
+        ];
+        if reversed {
+            indexes.reverse();
+        }
+
+        let mut finder = DuplicateFinder::default();
+        for index in &indexes {
+            finder.add(index);
+        }
+        let mut checker = pack_checker(&[(id, size)]);
+        checker.duplicate_entries = finder.into_duplicate_entries();
+
+        let new_indexes: Vec<_> = indexes
+            .into_iter()
+            .map(|index| checker.check_pack(index, read_all).0)
+            .collect();
+        let plan = checker.into_plan();
+        assert_eq!(plan.duplicates, 1);
+        assert!(plan.missing.is_empty());
+        if read_all {
+            // the kept entry is re-read and keeps its mark and time
+            assert!(kept(&new_indexes).is_empty());
+            assert_eq!(plan.to_read.len(), 1);
+            let old = plan.to_read[0].old.as_ref().unwrap();
+            assert_eq!((old.mark, old.time.map(Timestamp::as_second)), expected);
+        } else {
+            assert_eq!(kept(&new_indexes), vec![expected]);
+            assert!(plan.to_read.is_empty());
+        }
+    }
 }

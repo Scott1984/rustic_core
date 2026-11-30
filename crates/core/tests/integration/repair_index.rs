@@ -15,7 +15,7 @@ use rustic_core::{
     KeyOptions, PathList, PruneOptions, ReadBackend, RepairIndexOptions, Repository,
     RepositoryBackends, RepositoryOptions, WriteBackend,
     jiff::Timestamp,
-    repofile::{IndexBlob, IndexFile, PackId, SnapshotFile},
+    repofile::{IndexBlob, IndexFile, PackId, SnapshotFile, SnapshotId},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 
@@ -623,6 +623,68 @@ fn repair_index_dry_run_does_not_modify(tar_gz_testdata: Result<TestSource>) -> 
             .repair_index(&RepairIndexOptions::default().read_all(read_all), true)?;
         assert_eq!(repo.index_state()?, state);
         assert_eq!(repo.cold.list_with_size(FileType::Pack)?, pack_list);
+    }
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_resolves_duplicates_like_prune(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] read_all: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    // The order in which index files are read is random, so repeat a few times
+    for _ in 0..8 {
+        let repo = TestRepo::new(&source, InMemoryBackend::new(), false)?;
+        let read_files = |tpe| -> Result<Vec<(Id, Vec<u8>)>> {
+            repo.cold
+                .list(tpe)?
+                .into_iter()
+                .map(|id| Ok((id, repo.cold.read_full(tpe, &id)?.to_vec())))
+                .collect()
+        };
+        let old_index = read_files(FileType::Index)?;
+        let old_snapshots = read_files(FileType::Snapshot)?;
+
+        // second backup, then remove the first snapshot and prune to mark its packs for deletion
+        let opts = BackupOptions::default().as_path(PathBuf::from_str("test")?);
+        let paths = PathList::from_iter(Some(source.path().join("0/0/9/2")));
+        let _ = repo.repo.backup(&opts, &paths, SnapshotFile::default())?;
+        let ids: Vec<_> = old_snapshots
+            .iter()
+            .map(|(id, _)| SnapshotId::from(*id))
+            .collect();
+        repo.repo.delete_snapshots(&ids)?;
+        let prune_opts = PruneOptions::default();
+        let plan = repo.repo.prune_plan(&prune_opts)?;
+        repo.repo.prune(&prune_opts, plan)?;
+
+        // simulate an interrupted prune (old index files still exist) together with a parallel
+        // backup (using the first snapshot): packs are now contained unmarked and marked for deletion.
+        for (tpe, files) in [
+            (FileType::Index, &old_index),
+            (FileType::Snapshot, &old_snapshots),
+        ] {
+            for (id, content) in files {
+                repo.cold
+                    .write_bytes(tpe, id, true, content.clone().into())?;
+            }
+        }
+        let entries = repo.index_entries()?;
+        assert!(entries.values().any(|e| {
+            e.iter().any(|e| e.list == "packs") && e.iter().any(|e| e.list == "packs_to_delete")
+        }));
+        repo.check()?;
+
+        repo.repo
+            .repair_index(&RepairIndexOptions::default().read_all(read_all), false)?;
+
+        for (id, entry) in repo.index_entries()? {
+            assert_eq!(entry.len(), 1, "duplicate entries for pack {id}");
+            let unmarked = entries[&id].iter().any(|e| e.list == "packs");
+            assert_eq!(entry[0].list == "packs", unmarked, "pack {id}");
+        }
+        repo.check()?;
     }
     Ok(())
 }

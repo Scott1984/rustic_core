@@ -105,6 +105,20 @@ impl IndexMarkType {
     }
 }
 
+/// The precedence of an index entry if a pack is contained multiple times in the index: Only the
+/// entry with the smallest precedence should be kept.
+///
+/// Entries are ordered first by mark (to-recover -> none -> to-delete), then by the earliest time.
+/// By this ordering we are cautious not to take a mark which may lead to data loss with a parallel backup:
+/// - if we have to-recover together with other marks, keep this. It is more safe than none because we could accidentally recover too early.
+/// - if we have to-delete and none, the backup may use the data, so we have to ignore the to-delete (which may potentially be deleted)
+pub(crate) fn duplicate_precedence(
+    mark: IndexMarkType,
+    time: Option<Timestamp>,
+) -> (IndexMarkType, Option<Timestamp>) {
+    (mark, time)
+}
+
 #[serde_as]
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
