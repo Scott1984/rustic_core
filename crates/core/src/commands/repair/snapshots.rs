@@ -13,6 +13,7 @@ use crate::{
         ModifierAction, ModifierChange, NodeAction, TreeAction, TreeModifier, Visitor,
     },
     blob::tree::{Tree, TreeId},
+    commands::repair::index::format_ids,
     error::{ErrorKind, RusticError, RusticResult},
     index::ReadGlobalIndex,
     repofile::{Node, SnapshotFile, StringList, snapshotfile::SnapshotId},
@@ -251,6 +252,13 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
                 repo.progress_counter("remove defect snapshots"),
             )?;
         }
+    } else if !state.delete.is_empty() {
+        warn!(
+            "{} defect snapshot(s) {} kept as `--delete` is not given: {}. As long as they reference missing data, `rustic check` and `rustic prune` keep failing. If the missing files still exist in the backup sources, run backup again: This re-adds the missing data and repairs these snapshots. Otherwise, verify the repaired snapshots and remove these snapshots using `rustic forget`, or run `repair snapshots` again with `--delete`.",
+            state.delete.len(),
+            if dry_run { "would be" } else { "are" },
+            format_ids(state.delete.iter()),
+        );
     }
 
     Ok(())

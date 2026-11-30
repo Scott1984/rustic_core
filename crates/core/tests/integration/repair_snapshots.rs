@@ -2,11 +2,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex, Once},
+    thread::{self, ThreadId},
 };
 
 use anyhow::Result;
 use insta::{Settings, assert_ron_snapshot};
+use log::{Level, LevelFilter, Log, Metadata, Record};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use tempfile::tempdir;
@@ -255,5 +257,99 @@ fn repair_snapshots_repairs_tree_missing_in_index(
     assert_eq!(repaired.original, Some(snaps.b.id));
     assert_ne!(repaired.tree, snaps.b.tree);
     snaps.repo.check()?;
+    Ok(())
+}
+
+/// Captures the warnings logged by each thread
+struct WarnCapture(Mutex<Vec<(ThreadId, String)>>);
+
+impl Log for WarnCapture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.level() <= Level::Warn
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((thread::current().id(), record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static WARNINGS: WarnCapture = WarnCapture(Mutex::new(Vec::new()));
+
+/// Start capturing warnings (of all threads) and return the warnings logged by the current thread
+fn warnings_of_current_thread() -> Vec<String> {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&WARNINGS).expect("no other logger is set");
+        log::set_max_level(LevelFilter::Warn);
+    });
+    let id = thread::current().id();
+    WARNINGS
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(thread, _)| *thread == id)
+        .map(|(_, msg)| msg.clone())
+        .collect()
+}
+
+/// Without `--delete`, `repair snapshots` keeps the original snapshots and warns about them
+#[rstest]
+fn repair_snapshots_warns_if_defect_snapshots_are_kept(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] dry_run: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let snaps = TwoSnapshots::new(&source, InMemoryBackend::new(), false)?;
+    snaps.damage_a()?;
+    let before = warnings_of_current_thread().len();
+
+    snaps.repair(false, dry_run)?;
+
+    let snapshots = snaps.repo.repo.get_all_snapshots()?;
+    assert!(snapshots.iter().any(|sn| sn.id == snaps.a.id));
+    assert!(snapshots.iter().any(|sn| sn.id == snaps.b.id));
+    assert_eq!(
+        snapshots
+            .iter()
+            .any(|sn| sn.id != snaps.a.id && sn.original == Some(snaps.a.id)),
+        !dry_run
+    );
+
+    let warnings = warnings_of_current_thread();
+    let kept: Vec<_> = warnings[before..]
+        .iter()
+        .filter(|msg| msg.contains("kept as `--delete` is not given"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{warnings:?}");
+    let msg = kept[0];
+    assert!(msg.contains(&snaps.a.id.to_string()), "{msg}");
+    assert!(
+        msg.contains(if dry_run { "would be kept" } else { "are kept" }),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("`rustic check` and `rustic prune` keep failing"),
+        "{msg}"
+    );
+    assert!(msg.contains("run backup again"), "{msg}");
+    assert!(msg.contains("rustic forget"), "{msg}");
+    assert!(msg.contains("--delete"), "{msg}");
+
+    // no warning with `--delete`
+    let before = warnings_of_current_thread().len();
+    snaps.repair(true, true)?;
+    assert!(
+        !warnings_of_current_thread()[before..]
+            .iter()
+            .any(|msg| msg.contains("kept as `--delete` is not given"))
+    );
     Ok(())
 }

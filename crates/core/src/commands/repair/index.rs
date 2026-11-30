@@ -5,7 +5,7 @@ use log::{debug, info, warn};
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write,
+    fmt::{Display, Write},
 };
 
 use crate::{
@@ -49,11 +49,11 @@ pub struct RepairIndexOptions {
     pub max_remove: Option<usize>,
 }
 
-/// Maximum number of pack ids to show in messages
+/// Maximum number of ids to show in messages
 const MAX_IDS_SHOWN: usize = 10;
 
-/// Format a list of pack ids for messages, showing at most [`MAX_IDS_SHOWN`] ids
-fn format_ids<'a>(ids: impl ExactSizeIterator<Item = &'a PackId>) -> String {
+/// Format a list of ids for messages, showing at most [`MAX_IDS_SHOWN`] ids
+pub(super) fn format_ids<'a, T: Display + 'a>(ids: impl ExactSizeIterator<Item = &'a T>) -> String {
     let len = ids.len();
     let mut s = ids
         .take(MAX_IDS_SHOWN)
