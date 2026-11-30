@@ -24,6 +24,26 @@ pub enum PackFileErrorKind {
 
 pub(crate) type PackFileResult<T> = Result<T, PackFileErrorKind>;
 
+/// Error when reading a [`PackHeader`] from a pack file, see [`PackHeader::read_from_file`]
+#[derive(Debug)]
+pub(crate) enum PackHeaderReadError {
+    /// The pack file could not be read from the backend, e.g. because it is not warmed up, access
+    /// is denied or there was a network error. The pack file itself may be fine.
+    Unreadable(Box<RusticError>),
+    /// The pack file was read, but it does not contain a valid pack header, e.g. because it is
+    /// truncated or its contents are corrupted.
+    Invalid(Box<RusticError>),
+}
+
+impl PackHeaderReadError {
+    /// Returns the underlying error
+    pub(crate) fn into_inner(self) -> Box<RusticError> {
+        match self {
+            Self::Unreadable(err) | Self::Invalid(err) => err,
+        }
+    }
+}
+
 impl_repoid!(PackId, FileType::Pack);
 
 pub(super) mod constants {
@@ -252,6 +272,7 @@ impl PackHeader {
     ///
     /// # Errors
     ///
+    /// * If the pack file could not be read from the backend
     /// * If reading the binary representation failed
     /// * If the header length is too large
     /// * If the header length does not match the header contents
@@ -262,37 +283,101 @@ impl PackHeader {
         size_hint: Option<u32>,
         pack_size: u32,
     ) -> RusticResult<Self> {
+        Self::read_from_file(be, id, size_hint, pack_size).map_err(PackHeaderReadError::into_inner)
+    }
+
+    /// Read the pack header directly from a packfile using the backend and classify errors
+    ///
+    /// # Arguments
+    ///
+    /// * `be` - The backend to use
+    /// * `id` - The id of the packfile
+    /// * `size_hint` - The size hint for the pack header
+    /// * `pack_size` - The size of the packfile
+    ///
+    /// # Errors
+    ///
+    /// * [`PackHeaderReadError::Unreadable`] if the pack file could not be read from the backend
+    /// * [`PackHeaderReadError::Invalid`] if the pack file was read, but does not contain a valid
+    ///   pack header, e.g. it is truncated or its contents are corrupted
+    pub(crate) fn read_from_file(
+        be: &impl DecryptReadBackend,
+        id: PackId,
+        size_hint: Option<u32>,
+        pack_size: u32,
+    ) -> Result<Self, PackHeaderReadError> {
+        use PackHeaderReadError::{Invalid, Unreadable};
+
+        let read = |offset: u32, length: u32| {
+            let data = be
+                .read_partial(FileType::Pack, &id, false, offset, length)
+                .map_err(Unreadable)?;
+            if data.len() != length as usize {
+                // the backend returned less (or more) data than requested; this is not a
+                // problem of the pack file.
+                return Err(Unreadable(
+                    RusticError::new(
+                        ErrorKind::Backend,
+                        "Reading `{length}` bytes at offset `{offset}` of pack `{id}` returned `{returned}` bytes.",
+                    )
+                    .attach_context("id", id.to_string())
+                    .attach_context("offset", offset.to_string())
+                    .attach_context("length", length.to_string())
+                    .attach_context("returned", data.len().to_string()),
+                ));
+            }
+            Ok(data)
+        };
+
+        let too_small = || {
+            Invalid(
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "Pack `{id}` with size `{pack_size}` is too small to contain its header. Is the pack file truncated?",
+                )
+                .attach_context("id", id.to_string())
+                .attach_context("pack_size", pack_size.to_string()),
+            )
+        };
+
         // guess the header size from size_hint and pack_size
         // If the guess is too small, we have to re-read. If the guess is too large, we have to have read too much
         // but this should normally not matter too much. So we try to overguess here...
         let size_guess = size_hint.unwrap_or(0);
 
         // read (guessed) header + length field
-        let read_size = size_guess + constants::LENGTH_LEN;
-        let offset = pack_size - read_size;
-        let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;
+        let read_size = size_guess
+            .checked_add(constants::LENGTH_LEN)
+            .ok_or_else(too_small)?;
+        let offset = pack_size.checked_sub(read_size).ok_or_else(too_small)?;
+        let mut data = read(offset, read_size)?;
 
         // get header length from the file
         let size_real = PackHeaderLength::from_binary(&data.split_off(size_guess as usize))
             .map_err(|err| {
-                RusticError::with_source(
+                Invalid(RusticError::with_source(
                     ErrorKind::Internal,
                     "Reading pack header length failed",
                     err,
-                )
+                ))
             })?
             .to_u32();
         trace!("header size: {size_real}");
 
-        if size_real + constants::LENGTH_LEN > pack_size {
-            return Err(RusticError::new(
-                ErrorKind::Internal,
-                "Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!",
-            )
-            .attach_context("size_real", size_real.to_string())
-            .attach_context("pack_size", pack_size.to_string())
-            .attach_context("length", constants::LENGTH_LEN.to_string()));
-        }
+        let Some(offset) = size_real
+            .checked_add(constants::LENGTH_LEN)
+            .and_then(|len| pack_size.checked_sub(len))
+        else {
+            return Err(Invalid(
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!",
+                )
+                .attach_context("size_real", size_real.to_string())
+                .attach_context("pack_size", pack_size.to_string())
+                .attach_context("length", constants::LENGTH_LEN.to_string()),
+            ));
+        };
 
         // now read the header
         let data = if size_real <= size_guess {
@@ -300,30 +385,37 @@ impl PackHeader {
             data.split_off((size_guess - size_real) as usize)
         } else {
             // size_guess was too small; we have to read again
-            let offset = pack_size - size_real - constants::LENGTH_LEN;
-            be.read_partial(FileType::Pack, &id, false, offset, size_real)?
+            read(offset, size_real)?
         };
 
-        let header = Self::from_binary(&be.decrypt(&data)?).map_err(|err| {
-            RusticError::with_source(ErrorKind::Internal, "Reading pack header failed.", err)
+        let header = Self::from_binary(&be.decrypt(&data).map_err(Invalid)?).map_err(|err| {
+            Invalid(RusticError::with_source(
+                ErrorKind::Internal,
+                "Reading pack header failed.",
+                err,
+            ))
         })?;
 
         if header.size() != size_real {
-            return Err(RusticError::new(
-                ErrorKind::Internal,
-                "Read header length doesn't match header contents!",
-            )
-            .attach_context("size_real", size_real.to_string())
-            .attach_context("size_computed", header.size().to_string()));
+            return Err(Invalid(
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "Read header length doesn't match header contents!",
+                )
+                .attach_context("size_real", size_real.to_string())
+                .attach_context("size_computed", header.size().to_string()),
+            ));
         }
 
         if header.pack_size() != pack_size {
-            return Err(RusticError::new(
-                ErrorKind::Internal,
-                "pack size `{size_computed}` computed from header doesn't match real pack file size `{size_real}`!",
-            )
-            .attach_context("size_real", pack_size.to_string())
-            .attach_context("size_computed", header.pack_size().to_string()));
+            return Err(Invalid(
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "pack size `{size_computed}` computed from header doesn't match real pack file size `{size_real}`!",
+                )
+                .attach_context("size_real", pack_size.to_string())
+                .attach_context("size_computed", header.pack_size().to_string()),
+            ));
         }
 
         Ok(header)
@@ -394,5 +486,90 @@ impl<'a> PackHeaderRef<'a> {
                 .map_err(PackFileErrorKind::WritingBinaryRepresentationFailed)?;
         }
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        backend::{MockBackend, decrypt::DecryptBackend},
+        crypto::aespoly1305::Key,
+    };
+
+    fn read_header(be: MockBackend, size_hint: Option<u32>, pack_size: u32) -> PackHeaderReadError {
+        let be = DecryptBackend::new(Arc::new(be), Key::new());
+        PackHeader::read_from_file(&be, PackId::default(), size_hint, pack_size)
+            .expect_err("reading the header should fail")
+    }
+
+    #[test]
+    fn truncated_pack_is_invalid_and_not_read() {
+        // no expectations: any read would panic
+        let be = MockBackend::new();
+        assert!(matches!(
+            read_header(be, Some(100), 50),
+            PackHeaderReadError::Invalid(_)
+        ));
+        let be = MockBackend::new();
+        assert!(matches!(
+            read_header(be, None, 3),
+            PackHeaderReadError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn backend_error_is_unreadable() {
+        let mut be = MockBackend::new();
+        _ = be
+            .expect_read_partial()
+            .returning(|_, _, _, _, _| Err(RusticError::new(ErrorKind::Backend, "not warm")));
+        assert!(matches!(
+            read_header(be, Some(10), 100),
+            PackHeaderReadError::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn short_read_is_unreadable() {
+        let mut be = MockBackend::new();
+        _ = be
+            .expect_read_partial()
+            .returning(|_, _, _, _, _| Ok(Bytes::from_static(&[0; 3])));
+        assert!(matches!(
+            read_header(be, Some(10), 100),
+            PackHeaderReadError::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn too_large_header_length_is_invalid() {
+        let mut be = MockBackend::new();
+        _ = be
+            .expect_read_partial()
+            .returning(|_, _, _, _, _| Ok(Bytes::from_static(&[0xff; 4])));
+        assert!(matches!(
+            read_header(be, None, 100),
+            PackHeaderReadError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn undecryptable_header_is_invalid() {
+        let mut be = MockBackend::new();
+        // header length 40, followed by garbage
+        _ = be.expect_read_partial().returning(|_, _, _, _, length| {
+            let mut data = vec![0x42; length as usize - 4];
+            data.extend_from_slice(&40_u32.to_le_bytes());
+            Ok(data.into())
+        });
+        assert!(matches!(
+            read_header(be, Some(40), 100),
+            PackHeaderReadError::Invalid(_)
+        ));
     }
 }
