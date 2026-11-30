@@ -39,6 +39,10 @@ pub mod in_memory_backend {
         fail_reads: IdSets,
         /// if set, listing only returns the first n files of the given type
         list_limit: RwLock<EnumMap<FileType, Option<usize>>>,
+        /// if set, only the given number of further writes of the given type succeed
+        writes_left: RwLock<EnumMap<FileType, Option<usize>>>,
+        /// if set, only the given number of further removals of the given type succeed
+        removes_left: RwLock<EnumMap<FileType, Option<usize>>>,
     }
 
     impl Clone for InMemoryBackend {
@@ -53,6 +57,8 @@ pub mod in_memory_backend {
                 reads: clone_id_sets(&self.reads),
                 fail_reads: clone_id_sets(&self.fail_reads),
                 list_limit: RwLock::new(*self.list_limit.read().unwrap()),
+                writes_left: RwLock::new(*self.writes_left.read().unwrap()),
+                removes_left: RwLock::new(*self.removes_left.read().unwrap()),
             }
         }
     }
@@ -70,6 +76,8 @@ pub mod in_memory_backend {
                 reads: new_id_sets(),
                 fail_reads: new_id_sets(),
                 list_limit: RwLock::new(EnumMap::from_fn(|_| None)),
+                writes_left: RwLock::new(EnumMap::from_fn(|_| None)),
+                removes_left: RwLock::new(EnumMap::from_fn(|_| None)),
             }
         }
 
@@ -135,6 +143,38 @@ pub mod in_memory_backend {
         /// Truncate listing files of the given type to the first `limit` files (or don't truncate if `None`)
         pub fn truncate_list(&self, tpe: FileType, limit: Option<usize>) {
             self.list_limit.write().unwrap()[tpe] = limit;
+        }
+
+        /// Let writes of the given type fail after `count` further successful writes (or never fail if `None`)
+        pub fn fail_writes_after(&self, tpe: FileType, count: Option<usize>) {
+            self.writes_left.write().unwrap()[tpe] = count;
+        }
+
+        /// Let removals of the given type fail after `count` further successful removals (or never fail if `None`)
+        pub fn fail_removes_after(&self, tpe: FileType, count: Option<usize>) {
+            self.removes_left.write().unwrap()[tpe] = count;
+        }
+
+        /// Returns an error if the counter is exhausted, otherwise decrements it
+        fn take(
+            counter: &RwLock<EnumMap<FileType, Option<usize>>>,
+            tpe: FileType,
+            id: &Id,
+        ) -> RusticResult<()> {
+            let mut counter = counter.write().unwrap();
+            match counter[tpe].as_mut() {
+                None => Ok(()),
+                Some(0) => Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "tpe {tpe} id `{id}`: injected write/remove error",
+                )
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_string())),
+                Some(n) => {
+                    *n -= 1;
+                    Ok(())
+                }
+            }
         }
 
         fn check_read(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
@@ -264,6 +304,7 @@ pub mod in_memory_backend {
             _cacheable: bool,
             content: BytesList,
         ) -> RusticResult<()> {
+            Self::take(&self.writes_left, tpe, id)?;
             let mut bytes = BytesMut::new();
             for input in content.slice() {
                 bytes.extend_from_slice(input);
@@ -280,6 +321,7 @@ pub mod in_memory_backend {
         }
 
         fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+            Self::take(&self.removes_left, tpe, id)?;
             if self.map.write().unwrap()[tpe].remove(id).is_none() {
                 return Err(
                     RusticError::new(ErrorKind::Backend, "ID `{id}` does not exist.")
