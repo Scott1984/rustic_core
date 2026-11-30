@@ -13,6 +13,7 @@ use crate::{
         FileType, ReadBackend,
         decrypt::{DecryptBackend, DecryptReadBackend, DecryptWriteBackend},
     },
+    crypto::aespoly1305::Key,
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
     repofile::{
@@ -438,6 +439,30 @@ fn write_index<S: Open>(
     packs: Vec<IndexPack>,
 ) -> RusticResult<()> {
     let be = repo.dbe();
+    write_new_index(be, changed_index, packs).map_err(|err| {
+        write_guidance(repo)
+            .into_iter()
+            .fold(err, |err, line| err.append_guidance_line(line))
+    })?;
+
+    be.delete_list(
+        true,
+        changed_index.iter().map(|(index_id, _)| index_id),
+        repo.progress_counter("removing old index files..."),
+    )
+    .map_err(|err| {
+        err.append_guidance_line(
+            "Removing the old index files failed. No index entry is lost, but the index may contain duplicate entries. Run `repair index` again to remove them.",
+        )
+    })
+}
+
+/// Write the changed index files and the index entries of the given packs
+fn write_new_index(
+    be: &DecryptBackend<Key>,
+    changed_index: &[(IndexId, IndexFile)],
+    packs: Vec<IndexPack>,
+) -> RusticResult<()> {
     for (_, new_index) in changed_index {
         if !new_index.is_empty() {
             _ = be.save_file(new_index)?;
@@ -447,13 +472,40 @@ fn write_index<S: Open>(
     for pack in packs {
         indexer.write().unwrap().add(pack)?;
     }
-    indexer.write().unwrap().finalize()?;
+    indexer.write().unwrap().finalize()
+}
 
-    be.delete_list(
-        true,
-        changed_index.iter().map(|(index_id, _)| index_id),
-        repo.progress_counter("removing old index files..."),
-    )
+/// Guidance for errors from writing the new index files
+///
+/// For hot/cold repositories, files are written to the hot part first. So if writing to the cold
+/// part fails, the hot part may contain index files which are missing in the cold part. We don't
+/// remove them automatically, as they could also belong to a concurrent backup.
+fn write_guidance<S>(repo: &Repository<S>) -> Vec<String> {
+    let mut guidance = vec![
+        "Writing the repaired index failed. The old index files have not been removed, so no index entry is lost, but the index may contain duplicate entries. Run `repair index` again to remove them.".to_string(),
+    ];
+    let Some(be_hot) = &repo.be_hot else {
+        return guidance;
+    };
+    let (Ok(hot), Ok(cold)) = (
+        be_hot.list(FileType::Index),
+        repo.be_cold.list(FileType::Index),
+    ) else {
+        return guidance;
+    };
+    let cold: HashSet<_> = cold.into_iter().collect();
+    let only_hot: Vec<_> = hot
+        .into_iter()
+        .filter(|id| !cold.contains(id))
+        .map(|id| id.to_string())
+        .collect();
+    if !only_hot.is_empty() {
+        guidance.push(format!(
+            "These index files exist only in the hot part of the repository, probably written by this run: {}. They make `rustic check` fail and are not removed by `repair index`. If no backup is running, remove them from the hot part of the repository, then run `repair index` again.",
+            only_hot.join(", ")
+        ));
+    }
+    guidance
 }
 
 /// A pack file whose header needs to be read

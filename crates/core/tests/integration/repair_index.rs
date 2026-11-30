@@ -892,3 +892,34 @@ fn repair_index_does_not_lose_entries_if_writing_fails(
     repo.check()?;
     Ok(())
 }
+
+#[rstest]
+fn repair_index_reports_hot_only_index_files_if_writing_fails(
+    tar_gz_testdata: Result<TestSource>,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_cold(), true)?;
+    let entries = repo.index_entries()?;
+    // writing index files to the cold part fails, the hot part is written before
+    repo.cold.fail_writes_after(FileType::Index, Some(0));
+
+    let opts = RepairIndexOptions::default().read_all(true);
+    let err = repo.repo.repair_index(&opts, false).unwrap_err();
+    let (cold, hot) = repo.index_files()?;
+    let only_hot: Vec<_> = hot.difference(&cold).collect();
+    assert_eq!(only_hot.len(), 1);
+    let msg = err.to_string();
+    assert!(msg.contains("exist only in the hot part"), "{err}");
+    assert!(msg.contains(&only_hot[0].to_string()), "{err}");
+    assert_eq!(repo.index_entries()?, entries);
+
+    // following the guidance repairs the repository
+    repo.cold.fail_writes_after(FileType::Index, None);
+    repo.hot().remove(FileType::Index, only_hot[0], true)?;
+    repo.repo.repair_index(&opts, false)?;
+    assert_eq!(repo.index_entries()?, entries);
+    let (cold, hot) = repo.index_files()?;
+    assert_eq!(cold, hot);
+    repo.check()?;
+    Ok(())
+}
