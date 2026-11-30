@@ -172,7 +172,7 @@ impl TestRepo {
         Ok(())
     }
 
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         self.repo.check(CheckOptions::default())?.is_ok()?;
         Ok(())
     }

@@ -3,7 +3,7 @@ use anyhow::Result;
 use rstest::rstest;
 
 use rustic_core::{
-    FileType, Id, PruneOptions, ReadBackend, RepairIndexOptions, WriteBackend,
+    CheckOptions, FileType, Id, PruneOptions, ReadBackend, RepairIndexOptions, WriteBackend,
     repofile::{BlobType, IndexFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -148,5 +148,142 @@ fn prune_blob_missing_in_index(
     assert!(msg.contains("without `--delete`"), "{msg}");
     assert!(msg.contains("run backup again"), "{msg}");
     assert!(msg.contains("rustic forget"), "{msg}");
+    Ok(())
+}
+
+/// The findings of `check`: the debug representation (starting with the name of the `CheckError`
+/// variant) and the message
+fn check_messages(repo: &TestRepo) -> Result<Vec<(String, String)>> {
+    Ok(repo
+        .repo
+        .check(CheckOptions::default())?
+        .0
+        .into_iter()
+        .map(|(_, err)| (format!("{err:?}"), err.to_string()))
+        .collect())
+}
+
+/// The message of the finding of `check` with the given variant name for the given pack
+fn finding<'a>(findings: &'a [(String, String)], variant: &str, pack: &Id) -> &'a str {
+    let pack = pack.to_hex();
+    &findings
+        .iter()
+        .find(|(debug, _)| {
+            debug.starts_with(&format!("{variant} ")) && debug.contains(pack.as_str())
+        })
+        .unwrap_or_else(|| panic!("no {variant} for pack {}: {findings:?}", pack.as_str()))
+        .1
+}
+
+/// Assert that no finding of check advises to run `repair index` without further explanation
+fn assert_no_plain_repair_index(findings: &[(String, String)]) {
+    for (_, msg) in findings {
+        assert!(!msg.contains("To repair: 'rustic repair index'."), "{msg}");
+    }
+}
+
+#[rstest]
+fn check_tree_pack_only_in_hot(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), true)?;
+    let pack = first_pack(&repo, BlobType::Tree)?;
+    repo.cold.remove(FileType::Pack, &pack, false)?;
+
+    let findings = check_messages(&repo)?;
+    assert_no_plain_repair_index(&findings);
+    assert!(
+        !findings
+            .iter()
+            .any(|(debug, _)| debug.starts_with("NoPack ")),
+        "{findings:?}"
+    );
+    let msg = finding(&findings, "NoColdPackButHot", &pack);
+    assert!(msg.contains("only present in the hot part"), "{msg}");
+    assert!(msg.contains("rustic init --hot-only"), "{msg}");
+    assert!(msg.contains("Don't remove it from the index"), "{msg}");
+
+    // the advice works
+    repo.repo.repair_hotcold_packs(false)?;
+    repo.check()?;
+    Ok(())
+}
+
+#[rstest]
+fn check_tree_pack_only_in_cold(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), true)?;
+    let pack = first_pack(&repo, BlobType::Tree)?;
+    repo.hot().remove(FileType::Pack, &pack, false)?;
+
+    let findings = check_messages(&repo)?;
+    assert_no_plain_repair_index(&findings);
+    let msg = finding(&findings, "NoHotPack", &pack);
+    assert!(msg.contains("rustic init --hot-only"), "{msg}");
+    assert!(
+        msg.contains("'rustic repair index' does not repair this"),
+        "{msg}"
+    );
+    assert!(msg.contains("Don't run 'rustic repair snapshots'"), "{msg}");
+
+    // the advice works
+    repo.repo.repair_hotcold_packs(false)?;
+    repo.check()?;
+    Ok(())
+}
+
+#[rstest]
+fn check_data_pack_missing(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] hot_cold: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), hot_cold)?;
+    let pack = first_pack(&repo, BlobType::Data)?;
+    repo.cold.remove(FileType::Pack, &pack, false)?;
+
+    let findings = check_messages(&repo)?;
+    assert_no_plain_repair_index(&findings);
+    let msg = finding(&findings, "NoPack", &pack);
+    assert!(msg.contains("Check that it is really missing"), "{msg}");
+    assert!(msg.contains("rustic repair index"), "{msg}");
+    assert!(msg.contains("run backup again"), "{msg}");
+    assert!(!msg.contains("init --hot-only"), "{msg}");
+    Ok(())
+}
+
+#[rstest]
+fn check_pack_size_mismatch(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] hot_cold: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), hot_cold)?;
+    let pack = first_pack(&repo, BlobType::Data)?;
+    let mut content = repo.cold.read_full(FileType::Pack, &pack)?.to_vec();
+    content.extend_from_slice(&[0; 10]);
+    TestRepo::replace_pack(&repo.cold, &pack, content)?;
+
+    let findings = check_messages(&repo)?;
+    assert_no_plain_repair_index(&findings);
+    let msg = finding(&findings, "PackSizeMismatchIndex", &pack);
+    assert!(msg.contains("re-reads the pack header"), "{msg}");
+    Ok(())
+}
+
+#[rstest]
+fn check_hot_pack_size_mismatch(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), true)?;
+    let pack = first_pack(&repo, BlobType::Tree)?;
+    let mut damaged = repo.cold.read_full(FileType::Pack, &pack)?.to_vec();
+    damaged.extend_from_slice(&[0; 10]);
+    TestRepo::replace_pack(repo.hot(), &pack, damaged)?;
+
+    let findings = check_messages(&repo)?;
+    assert_no_plain_repair_index(&findings);
+    let msg = finding(&findings, "HotPackSizeMismatchIndex", &pack);
+    assert!(msg.contains("manual checking"), "{msg}");
+    assert!(msg.contains("Don't use 'rustic init --hot-only'"), "{msg}");
+
     Ok(())
 }

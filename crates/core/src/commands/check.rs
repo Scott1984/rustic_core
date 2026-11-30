@@ -504,14 +504,17 @@ fn check_packs<S: Open>(
 
     p.finish();
 
-    if let Some(hot_be) = hot_be {
+    let hot_packs = if let Some(hot_be) = hot_be {
         let p = repo.progress_spinner("listing packs in hot repo...");
-        check_packs_list_hot(hot_be, tree_packs, &packs, collector)?;
+        let hot_packs = check_packs_list_hot(hot_be, tree_packs, &packs, collector)?;
         p.finish();
-    }
+        Some(hot_packs)
+    } else {
+        None
+    };
 
     let p = repo.progress_spinner("listing packs...");
-    check_packs_list(be, &mut packs, collector)?;
+    check_packs_list(be, &mut packs, hot_packs.as_ref(), collector)?;
     p.finish();
 
     Ok((index_collector, packs))
@@ -524,6 +527,7 @@ fn check_packs<S: Open>(
 ///
 /// * `be` - The backend to check
 /// * `packs` - The packs to check
+/// * `hot_packs` - The packs in the hot part, only for hot/cold repositories
 ///
 /// # Errors
 ///
@@ -531,6 +535,7 @@ fn check_packs<S: Open>(
 fn check_packs_list(
     be: &impl ReadBackend,
     packs: &mut IndexPacks,
+    hot_packs: Option<&BTreeSet<PackId>>,
     collector: &CheckResultsCollector,
 ) -> RusticResult<()> {
     let mut packs_from_be = be.list_with_size(FileType::Pack)?;
@@ -551,11 +556,12 @@ fn check_packs_list(
     }
 
     for (id, (size, mark)) in packs {
-        collector.add_error(CheckError::NoPack {
-            id: *id,
-            mark: *mark,
-            size: *size,
-        });
+        let (id, mark, size) = (*id, *mark, *size);
+        if hot_packs.is_some_and(|hot_packs| hot_packs.contains(&id)) {
+            collector.add_error(CheckError::NoColdPackButHot { id, mark, size });
+        } else {
+            collector.add_error(CheckError::NoPack { id, mark, size });
+        }
     }
     Ok(())
 }
@@ -570,13 +576,19 @@ fn check_packs_list(
 /// # Errors
 ///
 /// * If a pack is missing or has a different size
+///
+/// # Returns
+///
+/// The packs in the hot backend
 fn check_packs_list_hot(
     be: &impl ReadBackend,
     mut treepacks: IndexPacks,
     packs: &IndexPacks,
     collector: &CheckResultsCollector,
-) -> RusticResult<()> {
+) -> RusticResult<BTreeSet<PackId>> {
+    let mut hot_packs = BTreeSet::new();
     for (id, size) in be.list_with_size(FileType::Pack)? {
+        _ = hot_packs.insert(PackId::from(id));
         match treepacks.remove(&PackId::from(id)) {
             None => {
                 let id = PackId::from(id);
@@ -601,7 +613,7 @@ fn check_packs_list_hot(
     for (id, (size, mark)) in treepacks {
         collector.add_error(CheckError::NoHotPack { id, mark, size });
     }
-    Ok(())
+    Ok(hot_packs)
 }
 
 /// Check if all snapshots and contained trees can be loaded and contents exist in the index
@@ -883,16 +895,16 @@ pub enum CheckError {
     },
     /// pack {id} not referenced in index. Don't wory, this can be a parallel backup job. Will be automatically repaired by 'prune'.
     PackNotReferenced { id: Id },
-    /// hot pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
+    /// hot pack {id} not referenced in index. Can be a parallel or interrupted backup job and needs no repair (note that prune does not remove it from the hot part). If check also reports trees missing in the index, this pack may contain them: Copy it to the cold part if it is missing there, then run 'rustic repair index' to add it to the index.
     HotPackNotReferenced { id: PackId },
-    /// pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. To repair: 'rustic repair index'.
+    /// pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. Check the pack (e.g. using the tools of your storage provider). To repair: 'rustic repair index' re-reads the pack header (packs in cold storage need to be warmed up first) and removes the pack from the index if the header is invalid.
     PackSizeMismatchIndex {
         id: Id,
         mark: IndexMarkType,
         index_size: u32,
         size: u32,
     },
-    /// hot pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. To repair: 'rustic repair index'.
+    /// hot pack {id} mark: {mark}: size computed by index: {index_size}, actual size: {size}. This needs manual checking: Compare it with the copy in the cold part (e.g. using the tools of your storage provider) and replace the wrong copy by the correct one. Don't use 'rustic init --hot-only' for this: If the sizes of both copies differ, it replaces the copy in the cold part by the copy in the hot part.
     HotPackSizeMismatchIndex {
         id: Id,
         mark: IndexMarkType,
@@ -901,14 +913,20 @@ pub enum CheckError {
     },
     /// hot pack {id} is a data pack. This should not happen.
     HotDataPack { id: PackId },
-    /// hot pack {id} mark: {mark} is referenced by the index with size {size} but not present! To repair: 'rustic repair index'.
+    /// hot pack {id} mark: {mark} is referenced by the index with size {size} but not present! If the pack is present in the cold part (i.e. check reports no missing pack for it), copy it from the cold to the hot part, e.g. using 'rustic init --hot-only' (the pack needs to be warmed up; this also copies snapshot and index files missing in one part, so first resolve errors about cold files which do not exist). 'rustic repair index' does not repair this. Don't run 'rustic repair snapshots' before.
     NoHotPack {
         id: PackId,
         mark: IndexMarkType,
         size: u32,
     },
-    /// pack {id} mark: {mark} is referenced by the index with size {size} but not present! To repair: 'rustic repair index'.
+    /// pack {id} mark: {mark} is referenced by the index with size {size} but not present! Check that it is really missing (e.g. using the tools of your storage provider). If it is lost, remove it from the index using 'rustic repair index', then run backup again to re-add lost data which still exists in the backup sources.
     NoPack {
+        id: PackId,
+        mark: IndexMarkType,
+        size: u32,
+    },
+    /// pack {id} mark: {mark} is referenced by the index with size {size}, but only present in the hot part! To repair: Copy it from the hot to the cold part, e.g. using 'rustic init --hot-only' (this also copies snapshot and index files missing in one part, so first resolve errors about cold files which do not exist). Don't remove it from the index.
+    NoColdPackButHot {
         id: PackId,
         mark: IndexMarkType,
         size: u32,
