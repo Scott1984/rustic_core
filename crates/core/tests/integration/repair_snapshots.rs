@@ -282,6 +282,24 @@ fn repair_snapshots_aborts_on_read_error(tar_gz_testdata: Result<TestSource>) ->
     Ok(())
 }
 
+/// `repair snapshots` only saves repaired snapshots after the trees they reference have been
+/// written: If writing the trees fails, no snapshot is saved or removed
+#[rstest]
+fn repair_snapshots_saves_snapshots_after_trees(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] hot_cold: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let snaps = TwoSnapshots::new(&source, InMemoryBackend::new(), hot_cold)?;
+    snaps.damage_a()?;
+    let files = snaps.files(SNAPSHOT_INDEX)?;
+
+    snaps.repo.cold.fail_writes_after(FileType::Pack, Some(0));
+    assert!(snaps.repair(true, false).is_err());
+    assert_eq!(snaps.files(SNAPSHOT_INDEX)?, files);
+    Ok(())
+}
+
 /// `repair snapshots` still repairs trees which are missing in the index
 #[rstest]
 fn repair_snapshots_repairs_tree_missing_in_index(
