@@ -37,6 +37,13 @@ pub struct RepairIndexOptions {
     /// stay unindexed. Without this option, `repair index` aborts without modifying the repository.
     #[cfg_attr(feature = "clap", clap(long))]
     pub skip_unreadable: bool,
+
+    /// Maximum number of packs which may be removed from the index, i.e. packs which are contained
+    /// in the index but missing in the repository or whose header is invalid. If more packs would be
+    /// removed, abort without modifying the repository. [default: 0 for hot/cold repositories,
+    /// unlimited otherwise]
+    #[cfg_attr(feature = "clap", clap(long, value_name = "N"))]
+    pub max_remove: Option<usize>,
 }
 
 /// Maximum number of pack ids to show in messages
@@ -106,64 +113,70 @@ pub(crate) fn repair_index<S: Open>(
     }
     p.finish();
 
-    let (pack_read_header, blocked) = checker.into_pack_to_read();
-    if !blocked.is_empty() {
-        let details = blocked
-            .iter()
-            .take(MAX_IDS_SHOWN)
-            .map(|pack| format!("{} ({})", pack.id, pack.reason))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(RusticError::new(
-            ErrorKind::Repository,
-            "`{count}` pack(s) are inconsistent between the hot and the cold part of the repository: {details}. The repository has NOT been modified. For packs missing in the cold part, copy them from the hot part first, e.g. using `rustic init --hot-only`. If the sizes differ, check which copy is correct and fix the repository manually. Then retry.",
-        )
-        .attach_context("count", blocked.len().to_string())
-        .attach_context("details", details));
+    let plan = checker.into_plan();
+    check_blocked(&plan.blocked)?;
+    if !plan.missing.is_empty() {
+        info!(
+            "found {} pack(s) in the index which are missing in the repository: {}",
+            plan.missing.len(),
+            format_ids(plan.missing.iter())
+        );
     }
+    if plan.duplicates > 0 {
+        info!("found {} duplicate index entries", plan.duplicates);
+    }
+    // Check the limit before warming up and reading packs; this is checked again after reading.
+    let max_remove = opts
+        .max_remove
+        .unwrap_or_else(|| if repo.be_hot.is_some() { 0 } else { usize::MAX });
+    check_removals(max_remove, &plan.missing, &[])?;
 
     // only packs read from the cold part need to be warmed up
     repo.warm_up_wait(
-        pack_read_header
+        plan.to_read
             .iter()
             .filter(|pack| !pack.hot)
             .map(|pack| pack.id)
             .collect::<Vec<_>>()
             .into_iter(),
     )?;
-    let headers = read_pack_headers(repo, pack_read_header)?;
+    let to_read = plan.to_read.len();
+    let headers = read_pack_headers(repo, plan.to_read)?;
+    let unreadable = headers.unreadable.len();
 
     let mut new_packs = headers.packs;
-    if !headers.unreadable.is_empty() {
-        let ids = format_ids(headers.unreadable.iter().map(|pack| &pack.id));
-        if !opts.skip_unreadable {
-            return Err(RusticError::new(
-                ErrorKind::Backend,
-                "The headers of `{count}` pack(s) could not be read: {ids}. The repository has NOT been modified. If these packs are in cold or archive storage, warm them up first (e.g. using `--warm-up-command` and `--warm-up-wait-command`) and retry. Use `--skip-unreadable` to keep the current index entries of these packs and continue.",
-            )
-            .attach_context("count", headers.unreadable.len().to_string())
-            .attach_context("ids", ids));
-        }
-        warn!(
-            "keeping the index entries of {} pack(s) whose header could not be read: {ids}",
-            headers.unreadable.len(),
-        );
-        for pack in headers.unreadable {
-            match pack.old {
-                Some(old) => new_packs.push(old),
-                None => warn!("pack {}: not in index, leaving it unindexed", pack.id),
-            }
-        }
-    }
-
+    handle_unreadable(headers.unreadable, opts.skip_unreadable, &mut new_packs)?;
     if !headers.invalid.is_empty() {
         warn!(
-            "{} {} pack(s) with invalid header from the index: {}",
-            if dry_run { "would remove" } else { "removing" },
+            "found {} pack(s) in the index with invalid header: {}",
             headers.invalid.len(),
             format_ids(headers.invalid.iter())
         );
     }
+    if !headers.invalid_unindexed.is_empty() {
+        warn!(
+            "{} pack(s) not contained in the index have an invalid header and stay unindexed: {}",
+            headers.invalid_unindexed.len(),
+            format_ids(headers.invalid_unindexed.iter())
+        );
+    }
+    check_removals(max_remove, &plan.missing, &headers.invalid)?;
+
+    info!(
+        "{}: {} index file(s) to rewrite, {} pack header(s) read ({} unreadable), {} pack(s) removed from the index ({} missing, {} with invalid header), {} duplicate entries removed",
+        if dry_run {
+            "would repair index"
+        } else {
+            "repairing index"
+        },
+        changed_index.len(),
+        to_read,
+        unreadable,
+        plan.missing.len() + headers.invalid.len(),
+        plan.missing.len(),
+        headers.invalid.len(),
+        plan.duplicates,
+    );
 
     if dry_run {
         for (index_id, _) in &changed_index {
@@ -175,13 +188,84 @@ pub(crate) fn repair_index<S: Open>(
     write_index(repo, &changed_index, new_packs)
 }
 
+/// Abort if there are packs which are inconsistent between the hot and the cold part
+fn check_blocked(blocked: &[BlockedPack]) -> RusticResult<()> {
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    let details = blocked
+        .iter()
+        .take(MAX_IDS_SHOWN)
+        .map(|pack| format!("{} ({})", pack.id, pack.reason))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(RusticError::new(
+        ErrorKind::Repository,
+        "`{count}` pack(s) are inconsistent between the hot and the cold part of the repository: {details}. The repository has NOT been modified. For packs missing in the cold part, copy them from the hot part first, e.g. using `rustic init --hot-only`. If the sizes differ, check which copy is correct and fix the repository manually. Then retry.",
+    )
+    .attach_context("count", blocked.len().to_string())
+    .attach_context("details", details))
+}
+
+/// Abort if more than `max_remove` packs would be removed from the index
+fn check_removals(max_remove: usize, missing: &[PackId], invalid: &[PackId]) -> RusticResult<()> {
+    let count = missing.len() + invalid.len();
+    if count <= max_remove {
+        return Ok(());
+    }
+    Err(RusticError::new(
+        ErrorKind::Repository,
+        "Refusing to remove `{count}` pack(s) from the index, the limit is `{max_remove}`. `{missing}` pack(s) are contained in the index, but missing in the repository: {missing_ids}. `{invalid}` pack(s) have an invalid header: {invalid_ids}. The repository has NOT been modified. Packs can wrongly appear to be missing, e.g. if listing the repository was incomplete or a wrong repository location is used. Check that these packs are really missing or damaged, e.g. using the tools of your storage provider. If removing them from the index is intended, retry with `--max-remove {count}`.",
+    )
+    .attach_context("count", count.to_string())
+    .attach_context("max_remove", max_remove.to_string())
+    .attach_context("missing", missing.len().to_string())
+    .attach_context("missing_ids", format_ids(missing.iter()))
+    .attach_context("invalid", invalid.len().to_string())
+    .attach_context("invalid_ids", format_ids(invalid.iter())))
+}
+
+/// Abort if there are unreadable packs, unless `skip_unreadable` is set. Then keep the existing
+/// index entries of the unreadable packs.
+fn handle_unreadable(
+    unreadable: Vec<PackToRead>,
+    skip_unreadable: bool,
+    new_packs: &mut Vec<IndexPack>,
+) -> RusticResult<()> {
+    if unreadable.is_empty() {
+        return Ok(());
+    }
+    let ids = format_ids(unreadable.iter().map(|pack| &pack.id));
+    if !skip_unreadable {
+        return Err(RusticError::new(
+            ErrorKind::Backend,
+            "The headers of `{count}` pack(s) could not be read: {ids}. The repository has NOT been modified. If these packs are in cold or archive storage, warm them up first (e.g. using `--warm-up-command` and `--warm-up-wait-command`) and retry. Use `--skip-unreadable` to keep the current index entries of these packs and continue.",
+        )
+        .attach_context("count", unreadable.len().to_string())
+        .attach_context("ids", ids));
+    }
+    warn!(
+        "keeping the index entries of {} pack(s) whose header could not be read: {ids}",
+        unreadable.len(),
+    );
+    for pack in unreadable {
+        match pack.old {
+            Some(old) => new_packs.push(old),
+            None => warn!("pack {}: not in index, leaving it unindexed", pack.id),
+        }
+    }
+    Ok(())
+}
+
 /// The result of reading pack headers
 #[derive(Debug, Default)]
 struct ReadHeaders {
     /// The index entries of the packs whose header was read successfully
     packs: Vec<IndexPack>,
-    /// The packs whose header is invalid
+    /// The packs contained in the index whose header is invalid
     invalid: Vec<PackId>,
+    /// The packs not contained in the index whose header is invalid
+    invalid_unindexed: Vec<PackId>,
     /// The packs whose header could not be read
     unreadable: Vec<PackToRead>,
 }
@@ -209,7 +293,11 @@ fn read_pack_headers<S: Open>(
             Ok(header) => result.packs.push(pack.into_index_pack(header)),
             Err(PackHeaderReadError::Invalid(err)) => {
                 warn!("pack {id}: invalid pack header: {}", err.display_log());
-                result.invalid.push(id);
+                if pack.old.is_some() {
+                    result.invalid.push(id);
+                } else {
+                    result.invalid_unindexed.push(id);
+                }
             }
             Err(PackHeaderReadError::Unreadable(err)) => {
                 if result.unreadable.len() < MAX_IDS_SHOWN {
@@ -308,6 +396,23 @@ struct PackChecker {
     seen: HashSet<PackId>,
     packs_to_read: Vec<PackToRead>,
     blocked: Vec<BlockedPack>,
+    /// The packs contained in the index, but missing in the repository
+    missing: Vec<PackId>,
+    /// The number of duplicate index entries
+    duplicates: usize,
+}
+
+/// What to do to repair the index
+#[derive(Debug)]
+struct RepairPlan {
+    /// The packs whose header needs to be read
+    to_read: Vec<PackToRead>,
+    /// The packs which cannot be handled safely
+    blocked: Vec<BlockedPack>,
+    /// The packs contained in the index, but missing in the repository
+    missing: Vec<PackId>,
+    /// The number of duplicate index entries
+    duplicates: usize,
 }
 
 impl PackChecker {
@@ -339,6 +444,8 @@ impl PackChecker {
             seen: HashSet::new(),
             packs_to_read: Vec::new(),
             blocked: Vec::new(),
+            missing: Vec::new(),
+            duplicates: 0,
         })
     }
 
@@ -390,6 +497,7 @@ impl PackChecker {
             if !self.seen.insert(id) {
                 // this pack was already indexed in another index file => remove from index!
                 debug!("removing duplicate pack {id} from index");
+                self.duplicates += 1;
                 changed = true;
                 continue;
             }
@@ -407,6 +515,7 @@ impl PackChecker {
                 None => {
                     // this pack does not exist => remove from index!
                     debug!("removing non-existing pack {id} from index");
+                    self.missing.push(id);
                     changed = true;
                 }
                 Some(size) => {
@@ -429,14 +538,19 @@ impl PackChecker {
         (new_index, changed)
     }
 
-    /// Returns the packs whose header needs to be read and the blocked packs
-    fn into_pack_to_read(mut self) -> (Vec<PackToRead>, Vec<BlockedPack>) {
+    /// Returns the plan to repair the index
+    fn into_plan(mut self) -> RepairPlan {
         // add packs which are listed but not contained in the index
         let unindexed: Vec<_> = self.packs.drain().collect();
         for (id, size) in unindexed {
             self.read_pack(id, size, None);
         }
-        (self.packs_to_read, self.blocked)
+        RepairPlan {
+            to_read: self.packs_to_read,
+            blocked: self.blocked,
+            missing: self.missing,
+            duplicates: self.duplicates,
+        }
     }
 }
 
@@ -453,7 +567,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     }
     p.finish();
 
-    let (pack_read_header, _) = checker.into_pack_to_read();
+    let pack_read_header = checker.into_plan().to_read;
     // only packs read from the cold part need to be warmed up
     repo.warm_up_wait(
         pack_read_header

@@ -471,3 +471,158 @@ fn check_index_reads_tree_packs_from_hot(tar_gz_testdata: Result<TestSource>) ->
     assert!(cold.reads(FileType::Pack).is_disjoint(&tree_packs));
     Ok(())
 }
+
+#[rstest]
+fn repair_index_limits_removal_of_missing_packs(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] hot_cold: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let cold = if hot_cold {
+        InMemoryBackend::new_archive()
+    } else {
+        InMemoryBackend::new()
+    };
+    let repo = TestRepo::new(&source, cold, hot_cold)?;
+    let packs = if hot_cold {
+        repo.data_packs()?
+    } else {
+        repo.packs()?
+    };
+    let pack = *packs.first().unwrap();
+    repo.cold.remove(FileType::Pack, &pack, false)?;
+    let state = repo.index_state()?;
+
+    // the default limit is 0 for hot/cold repositories, unlimited otherwise
+    let limits = if hot_cold {
+        vec![None, Some(0)]
+    } else {
+        vec![Some(0)]
+    };
+    for limit in limits {
+        let opts = RepairIndexOptions::default().max_remove(limit);
+        let err = repo.repo.repair_index(&opts, false).unwrap_err();
+        assert!(err.to_string().contains("--max-remove 1"), "{err}");
+        assert!(err.to_string().contains(&pack.to_string()), "{err}");
+        assert_eq!(repo.index_state()?, state);
+    }
+
+    let opts = RepairIndexOptions::default().max_remove(Some(1));
+    repo.repo.repair_index(&opts, true)?;
+    assert_eq!(repo.index_state()?, state);
+    repo.repo.repair_index(&opts, false)?;
+    let mut expected = state.entries;
+    assert!(expected.remove(&PackId::from(pack)).is_some());
+    assert_eq!(repo.index_entries()?, expected);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_aborts_on_truncated_list(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    let packs: Vec<_> = repo.packs()?.into_iter().collect();
+    assert!(packs.len() >= 2);
+    // the listings omit all packs from `cutoff` on
+    let limit = packs.len() / 2;
+    let cutoff = packs[limit];
+    let hot_limit = repo.tree_packs()?.iter().filter(|id| **id < cutoff).count();
+    repo.cold.truncate_list(FileType::Pack, Some(limit));
+    repo.hot().truncate_list(FileType::Pack, Some(hot_limit));
+    let state = repo.index_state()?;
+
+    let err = repo
+        .repo
+        .repair_index(&RepairIndexOptions::default(), false)
+        .unwrap_err();
+    let count = packs.len() - limit;
+    assert!(
+        err.to_string().contains(&format!("--max-remove {count}")),
+        "{err}"
+    );
+    assert_eq!(repo.index_state()?, state);
+    // nothing was warmed up or read
+    assert!(repo.cold.warm_up_requests(FileType::Pack).is_empty());
+    assert!(repo.cold.reads(FileType::Pack).is_empty());
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_limits_removal_of_invalid_packs(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    let pack = *repo.data_packs()?.first().unwrap();
+    repo.cold.set_warm(FileType::Pack, &pack);
+    let mut content = repo.cold.read_full(FileType::Pack, &pack)?.to_vec();
+    content.truncate(10);
+    TestRepo::replace_pack(&repo.cold, &pack, content)?;
+    let state = repo.index_state()?;
+
+    let err = repo
+        .repo
+        .repair_index(&RepairIndexOptions::default(), false)
+        .unwrap_err();
+    assert!(err.to_string().contains("--max-remove 1"), "{err}");
+    assert_eq!(repo.index_state()?, state);
+
+    let opts = RepairIndexOptions::default().max_remove(Some(1));
+    repo.repo.repair_index(&opts, false)?;
+    let mut expected = state.entries;
+    assert!(expected.remove(&PackId::from(pack)).is_some());
+    assert_eq!(repo.index_entries()?, expected);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_removes_duplicates(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] dry_run: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    let state = repo.index_state()?;
+
+    // copy an index file (to another id) to get duplicate index entries
+    let index = *state.files.0.first().unwrap();
+    let content = repo.hot().read_full(FileType::Index, &index)?;
+    let copy = Id::random();
+    for be in [repo.cold.as_ref(), repo.hot()] {
+        be.write_bytes(FileType::Index, &copy, true, content.to_vec().into())?;
+    }
+    let duplicated = repo.index_state()?;
+    assert!(duplicated.entries.values().any(|e| e.len() > 1));
+
+    // duplicates are not counted as removed packs
+    repo.repo
+        .repair_index(&RepairIndexOptions::default(), dry_run)?;
+    if dry_run {
+        assert_eq!(repo.index_state()?, duplicated);
+    } else {
+        assert_eq!(repo.index_entries()?, state.entries);
+        let (cold, hot) = repo.index_files()?;
+        assert_eq!(cold, hot);
+        assert_eq!(cold.len(), state.files.0.len());
+    }
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_dry_run_does_not_modify(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), false)?;
+    let packs: Vec<_> = repo.packs()?.into_iter().collect();
+    assert!(packs.len() >= 2);
+    // one missing and one invalid pack
+    repo.cold.remove(FileType::Pack, &packs[0], false)?;
+    TestRepo::replace_pack(&repo.cold, &packs[1], vec![0; 10])?;
+    let state = repo.index_state()?;
+    let pack_list = repo.cold.list_with_size(FileType::Pack)?;
+
+    for read_all in [false, true] {
+        repo.repo
+            .repair_index(&RepairIndexOptions::default().read_all(read_all), true)?;
+        assert_eq!(repo.index_state()?, state);
+        assert_eq!(repo.cold.list_with_size(FileType::Pack)?, pack_list);
+    }
+    Ok(())
+}
