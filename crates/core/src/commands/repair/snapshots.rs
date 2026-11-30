@@ -88,14 +88,28 @@ impl<I: ReadGlobalIndex> Visitor for RepairState<'_, I> {
             ModifierAction::Process(id)
         }
     }
-    fn pre_process_tree(&mut self, tree: RusticResult<Tree>) -> RusticResult<TreeAction> {
-        Ok(tree.map_or_else(
-            |err| {
-                warn!("{}", err.display_log()); // TODO: id in error message
-                TreeAction::ProcessChangedTree(Tree::new())
-            },
-            TreeAction::ProcessUnchangedTree,
-        ))
+    fn pre_process_tree(
+        &mut self,
+        id: TreeId,
+        tree: RusticResult<Tree>,
+    ) -> RusticResult<TreeAction> {
+        match tree {
+            Ok(tree) => Ok(TreeAction::ProcessUnchangedTree(tree)),
+            // the tree is missing in the index => repair by replacing it with an empty tree
+            Err(err) if !self.index.has_tree(&id) => {
+                warn!("{}", err.display_log());
+                Ok(TreeAction::ProcessChangedTree(Tree::new()))
+            }
+            // The tree is contained in the index, but could not be read. It may be intact, so
+            // don't repair it, but abort. Modified snapshots are only saved after all snapshots
+            // have been processed, so no snapshot is modified.
+            Err(err) => Err(RusticError::with_source(
+                ErrorKind::Repository,
+                "Tree `{id}` is contained in the index, but could not be read. No snapshot has been modified or removed (only tree packs not referenced by the index may have been added). Reading a tree fails e.g. if a tree pack is missing in the hot part of a hot/cold repository, if a pack in cold storage is not warmed up, on backend errors or if the tree is damaged. `repair snapshots` only repairs trees which are missing in the index, as it would otherwise replace trees which may be intact by empty trees. Run `rustic check` and fix the reported problems first (e.g. copy tree packs missing in the hot part from the cold part using `rustic init --hot-only`), then retry. Only if a tree pack is really lost or damaged, delete it (in both parts of a hot/cold repository) and remove it from the index using `rustic repair index` before running `repair snapshots`.",
+                err,
+            )
+            .attach_context("id", id.to_string())),
+        }
     }
 
     fn process_node(&mut self, _path: &PathBuf, mut node: Node, _id: TreeId) -> NodeAction {
@@ -179,6 +193,8 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
 
     let mut state = RepairState::new(opts, repo.index());
     let modifier = TreeModifier::new(be, repo.index(), config_file, dry_run)?;
+    // modified snapshots are only saved after all snapshots have been processed
+    let mut repaired = Vec::new();
 
     for mut snap in snapshots {
         let snap_id = snap.id;
@@ -210,15 +226,20 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
                 snap.tree = id;
                 if dry_run {
                     info!("would have modified snapshot {snap_id}.");
-                } else {
-                    let new_id = be.save_file(&snap)?;
-                    info!("saved modified snapshot as {new_id}.");
                 }
+                repaired.push(snap);
                 state.delete.push(snap_id);
             }
         }
     }
     modifier.finalize()?;
+
+    if !dry_run {
+        for snap in repaired {
+            let new_id = be.save_file(&snap)?;
+            info!("saved modified snapshot as {new_id}.");
+        }
+    }
 
     if opts.delete {
         if dry_run {
