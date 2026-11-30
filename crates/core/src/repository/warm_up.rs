@@ -400,11 +400,7 @@ fn warm_up_batch_plural(
         if use_ids && arg.contains("%ids") {
             args.extend(batch.iter().map(|id| id.to_hex().to_string()));
         } else if use_paths && arg.contains("%paths") {
-            args.extend(
-                batch
-                    .iter()
-                    .map(|id| backend.warmup_path(FileType::Pack, id)),
-            );
+            args.extend(batch.iter().map(|id| backend.warmup_path(tpe, id)));
         } else {
             args.push(arg.replace("%tpe", &file_type));
         }
@@ -527,4 +523,69 @@ fn warm_up_repo<S>(
     progress_bar_ref.finish();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::backend::MockBackend;
+
+    fn backend_expecting(tpe: FileType, times: usize) -> MockBackend {
+        let mut be = MockBackend::new();
+        _ = be
+            .expect_warmup_path()
+            .withf(move |t, _| *t == tpe)
+            .times(times)
+            .returning(|t, id| format!("{t}/{id}"));
+        be
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    #[case(FileType::Config)]
+    #[case(FileType::Key)]
+    #[case(FileType::Snapshot)]
+    #[case(FileType::Index)]
+    #[case(FileType::Pack)]
+    fn warm_up_batch_plural_uses_file_type_for_paths(#[case] tpe: FileType) -> Result<()> {
+        let ids = [Id::random(), Id::random()];
+        let be = backend_expecting(tpe, ids.len());
+        let command: CommandInput = "true %paths".parse()?;
+
+        warm_up_batch_plural(
+            tpe,
+            &ids,
+            &command,
+            &WarmUpType::WarmUp,
+            &be,
+            &Progress::hidden(),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[rstest]
+    #[case(FileType::Config)]
+    #[case(FileType::Key)]
+    #[case(FileType::Snapshot)]
+    #[case(FileType::Index)]
+    #[case(FileType::Pack)]
+    fn warm_up_batch_singular_uses_file_type_for_path(#[case] tpe: FileType) -> Result<()> {
+        let ids = [Id::random(), Id::random()];
+        let be = backend_expecting(tpe, ids.len());
+        let command: CommandInput = "true %path".parse()?;
+
+        warm_up_batch_singular(
+            tpe,
+            &ids,
+            &command,
+            &WarmUpType::WarmUp,
+            &be,
+            &Progress::hidden(),
+        )?;
+        Ok(())
+    }
 }
