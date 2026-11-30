@@ -120,7 +120,7 @@ fn prune_pack_size_mismatch(
             "{msg}"
         );
         assert!(
-            msg.contains("`rustic init --hot-only` does not handle"),
+            msg.contains("replace it by the copy in the hot part"),
             "{msg}"
         );
     } else {
@@ -148,6 +148,9 @@ fn prune_blob_missing_in_index(
     assert!(msg.contains("without `--delete`"), "{msg}");
     assert!(msg.contains("run backup again"), "{msg}");
     assert!(msg.contains("rustic forget"), "{msg}");
+    // lost index files are handled first, as backup would upload existing data again
+    let reindex = msg.find("adds these packs to the index again").expect(&msg);
+    assert!(reindex < msg.find("run backup again").unwrap(), "{msg}");
     Ok(())
 }
 
