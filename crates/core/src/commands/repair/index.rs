@@ -2,7 +2,10 @@
 use derive_setters::Setters;
 use log::{debug, info, warn};
 
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 use crate::{
     backend::{
@@ -88,7 +91,7 @@ pub(crate) fn repair_index<S: Open>(
         .collect();
     p.finish();
 
-    let mut checker = PackChecker::new(repo)?;
+    let mut checker = PackChecker::new(repo, true)?;
 
     // First compute the complete plan and read all needed pack headers; only modify the
     // repository after everything has been read successfully.
@@ -103,8 +106,31 @@ pub(crate) fn repair_index<S: Open>(
     }
     p.finish();
 
-    let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|pack| pack.id))?;
+    let (pack_read_header, blocked) = checker.into_pack_to_read();
+    if !blocked.is_empty() {
+        let details = blocked
+            .iter()
+            .take(MAX_IDS_SHOWN)
+            .map(|pack| format!("{} ({})", pack.id, pack.reason))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(RusticError::new(
+            ErrorKind::Repository,
+            "`{count}` pack(s) are inconsistent between the hot and the cold part of the repository: {details}. The repository has NOT been modified. For packs missing in the cold part, copy them from the hot part first, e.g. using `rustic init --hot-only`. If the sizes differ, check which copy is correct and fix the repository manually. Then retry.",
+        )
+        .attach_context("count", blocked.len().to_string())
+        .attach_context("details", details));
+    }
+
+    // only packs read from the cold part need to be warmed up
+    repo.warm_up_wait(
+        pack_read_header
+            .iter()
+            .filter(|pack| !pack.hot)
+            .map(|pack| pack.id)
+            .collect::<Vec<_>>()
+            .into_iter(),
+    )?;
     let headers = read_pack_headers(repo, pack_read_header)?;
 
     let mut new_packs = headers.packs;
@@ -179,7 +205,7 @@ fn read_pack_headers<S: Open>(
     for pack in packs {
         let id = pack.id;
         debug!("reading pack {id}...");
-        match PackHeader::read_from_file(be, id, pack.size_hint, pack.size) {
+        match PackHeader::read_from_file(be, id, pack.size_hint, pack.size, pack.hot) {
             Ok(header) => result.packs.push(pack.into_index_pack(header)),
             Err(PackHeaderReadError::Invalid(err)) => {
                 warn!("pack {id}: invalid pack header: {}", err.display_log());
@@ -237,6 +263,8 @@ struct PackToRead {
     size_hint: Option<u32>,
     /// The size of the pack file
     size: u32,
+    /// Whether to read the pack from the hot part of a hot/cold repository
+    hot: bool,
     /// The index entry of the pack, if it is contained in the index
     old: Option<IndexPack>,
 }
@@ -257,13 +285,33 @@ impl PackToRead {
     }
 }
 
+/// A pack which cannot be handled safely because its copies in the hot and the cold part of the
+/// repository are inconsistent
+#[derive(Debug)]
+struct BlockedPack {
+    /// The pack id
+    id: PackId,
+    /// The reason
+    reason: &'static str,
+}
+
 struct PackChecker {
+    /// The packs (in the cold part for hot/cold repositories) and their sizes; packs found in the
+    /// index are removed
     packs: HashMap<PackId, u32>,
+    /// The packs in the hot part and their sizes, only for hot/cold repositories
+    hot_packs: Option<HashMap<PackId, u32>>,
+    /// Whether inconsistent hot/cold packs are blocked (`repair index`) or handled like in non
+    /// hot/cold repositories (checking the index when reading it)
+    block_hot_cold: bool,
+    /// The packs found in the index
+    seen: HashSet<PackId>,
     packs_to_read: Vec<PackToRead>,
+    blocked: Vec<BlockedPack>,
 }
 
 impl PackChecker {
-    fn new<S: Open>(repo: &Repository<S>) -> RusticResult<Self> {
+    fn new<S: Open>(repo: &Repository<S>, block_hot_cold: bool) -> RusticResult<Self> {
         let be = repo.dbe();
         let p = repo.progress_spinner("listing packs...");
         let packs: HashMap<_, _> = be
@@ -271,12 +319,66 @@ impl PackChecker {
             .into_iter()
             .map(|(id, size)| (PackId::from(id), size))
             .collect();
+        let hot_packs = repo
+            .be_hot
+            .as_ref()
+            .map(|be_hot| -> RusticResult<HashMap<_, _>> {
+                Ok(be_hot
+                    .list_with_size(FileType::Pack)?
+                    .into_iter()
+                    .map(|(id, size)| (PackId::from(id), size))
+                    .collect())
+            })
+            .transpose()?;
         p.finish();
 
         Ok(Self {
             packs,
+            hot_packs,
+            block_hot_cold,
+            seen: HashSet::new(),
             packs_to_read: Vec::new(),
+            blocked: Vec::new(),
         })
+    }
+
+    /// The size of the pack in the hot part, if this is a hot/cold repository and the pack exists there
+    fn hot_size(&self, id: &PackId) -> Option<u32> {
+        self.hot_packs.as_ref()?.get(id).copied()
+    }
+
+    /// Plan reading the header of the given pack with the given size
+    ///
+    /// For hot/cold repositories, packs which are also contained in the hot part (i.e. tree packs)
+    /// are read from the hot part. If the sizes in the hot and the cold part differ, the pack is blocked.
+    fn read_pack(&mut self, id: PackId, size: u32, old: Option<IndexPack>) {
+        let size_hint = old
+            .as_ref()
+            .map(|p| PackHeaderRef::from_index_pack(p).size());
+        let hot = match self.hot_size(&id) {
+            None => false,
+            Some(hot_size) if hot_size == size => true,
+            Some(hot_size) => {
+                if self.block_hot_cold {
+                    warn!(
+                        "pack {id}: size in cold part: {size}, size in hot part: {hot_size}, not repairing"
+                    );
+                    self.blocked.push(BlockedPack {
+                        id,
+                        reason: "sizes in hot and cold part differ",
+                    });
+                    return;
+                }
+                false
+            }
+        };
+        self.packs_to_read.push(PackToRead {
+            id,
+            size_hint,
+            size,
+            hot,
+            old,
+        });
     }
 
     fn check_pack(&mut self, indexfile: IndexFile, read_all: bool) -> (IndexFile, bool) {
@@ -285,9 +387,25 @@ impl PackChecker {
         for p in indexfile.all_packs() {
             let index_size = p.pack_size();
             let id = p.id;
+            if !self.seen.insert(id) {
+                // this pack was already indexed in another index file => remove from index!
+                debug!("removing duplicate pack {id} from index");
+                changed = true;
+                continue;
+            }
             match self.packs.remove(&id) {
+                None if self.block_hot_cold && self.hot_size(&id).is_some() => {
+                    warn!(
+                        "pack {id}: missing in cold part, but present in hot part, not repairing"
+                    );
+                    self.blocked.push(BlockedPack {
+                        id,
+                        reason: "missing in cold part, but present in hot part",
+                    });
+                    new_index.add(p);
+                }
                 None => {
-                    // this pack either does not exist or was already indexed in another index file => remove from index!
+                    // this pack does not exist => remove from index!
                     debug!("removing non-existing pack {id} from index");
                     changed = true;
                 }
@@ -300,12 +418,7 @@ impl PackChecker {
 
                     if index_size != size || read_all {
                         // pack exists, but sizes do not match or we want to read all pack files
-                        self.packs_to_read.push(PackToRead {
-                            id,
-                            size_hint: Some(PackHeaderRef::from_index_pack(&p).size()),
-                            size,
-                            old: Some(p),
-                        });
+                        self.read_pack(id, size, Some(p));
                         changed = true;
                     } else {
                         new_index.add(p);
@@ -316,16 +429,14 @@ impl PackChecker {
         (new_index, changed)
     }
 
-    fn into_pack_to_read(mut self) -> Vec<PackToRead> {
+    /// Returns the packs whose header needs to be read and the blocked packs
+    fn into_pack_to_read(mut self) -> (Vec<PackToRead>, Vec<BlockedPack>) {
         // add packs which are listed but not contained in the index
-        self.packs_to_read
-            .extend(self.packs.into_iter().map(|(id, size)| PackToRead {
-                id,
-                size_hint: None,
-                size,
-                old: None,
-            }));
-        self.packs_to_read
+        let unindexed: Vec<_> = self.packs.drain().collect();
+        for (id, size) in unindexed {
+            self.read_pack(id, size, None);
+        }
+        (self.packs_to_read, self.blocked)
     }
 }
 
@@ -333,7 +444,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     repo: &Repository<S>,
     mut collector: IndexCollector,
 ) -> RusticResult<GlobalIndex> {
-    let mut checker = PackChecker::new(repo)?;
+    let mut checker = PackChecker::new(repo, false)?;
     let be = repo.dbe();
 
     let p = repo.progress_counter("reading index...");
@@ -342,8 +453,16 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     }
     p.finish();
 
-    let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|pack| pack.id))?;
+    let (pack_read_header, _) = checker.into_pack_to_read();
+    // only packs read from the cold part need to be warmed up
+    repo.warm_up_wait(
+        pack_read_header
+            .iter()
+            .filter(|pack| !pack.hot)
+            .map(|pack| pack.id)
+            .collect::<Vec<_>>()
+            .into_iter(),
+    )?;
 
     let p = repo.progress_counter("reading pack headers");
 
@@ -360,7 +479,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
         .into_iter()
         .map(|pack| {
             debug!("reading pack {}...", pack.id);
-            let header = PackHeader::from_file(be, pack.id, pack.size_hint, pack.size)?;
+            let header = PackHeader::from_file(be, pack.id, pack.size_hint, pack.size, pack.hot)?;
             p.inc(1);
             Ok(pack.into_index_pack(header))
         })

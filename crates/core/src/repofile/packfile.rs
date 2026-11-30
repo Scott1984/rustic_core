@@ -269,6 +269,7 @@ impl PackHeader {
     /// * `id` - The id of the packfile
     /// * `size_hint` - The size hint for the pack header
     /// * `pack_size` - The size of the packfile
+    /// * `cacheable` - Whether the pack is cacheable, i.e. read from the hot part of a hot/cold repository
     ///
     /// # Errors
     ///
@@ -282,8 +283,10 @@ impl PackHeader {
         id: PackId,
         size_hint: Option<u32>,
         pack_size: u32,
+        cacheable: bool,
     ) -> RusticResult<Self> {
-        Self::read_from_file(be, id, size_hint, pack_size).map_err(PackHeaderReadError::into_inner)
+        Self::read_from_file(be, id, size_hint, pack_size, cacheable)
+            .map_err(PackHeaderReadError::into_inner)
     }
 
     /// Read the pack header directly from a packfile using the backend and classify errors
@@ -294,6 +297,7 @@ impl PackHeader {
     /// * `id` - The id of the packfile
     /// * `size_hint` - The size hint for the pack header
     /// * `pack_size` - The size of the packfile
+    /// * `cacheable` - Whether the pack is cacheable, i.e. read from the hot part of a hot/cold repository
     ///
     /// # Errors
     ///
@@ -305,12 +309,13 @@ impl PackHeader {
         id: PackId,
         size_hint: Option<u32>,
         pack_size: u32,
+        cacheable: bool,
     ) -> Result<Self, PackHeaderReadError> {
         use PackHeaderReadError::{Invalid, Unreadable};
 
         let read = |offset: u32, length: u32| {
             let data = be
-                .read_partial(FileType::Pack, &id, false, offset, length)
+                .read_partial(FileType::Pack, &id, cacheable, offset, length)
                 .map_err(Unreadable)?;
             if data.len() != length as usize {
                 // the backend returned less (or more) data than requested; this is not a
@@ -503,7 +508,7 @@ mod tests {
 
     fn read_header(be: MockBackend, size_hint: Option<u32>, pack_size: u32) -> PackHeaderReadError {
         let be = DecryptBackend::new(Arc::new(be), Key::new());
-        PackHeader::read_from_file(&be, PackId::default(), size_hint, pack_size)
+        PackHeader::read_from_file(&be, PackId::default(), size_hint, pack_size, false)
             .expect_err("reading the header should fail")
     }
 

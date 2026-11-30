@@ -19,6 +19,8 @@ use rustic_core::{
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 
+use tempfile::tempdir;
+
 use super::{TestSource, tar_gz_testdata};
 
 type Repo = Repository<IndexedIdsStatus>;
@@ -53,12 +55,25 @@ impl TestRepo {
     /// For hot/cold repositories, `cold` is the cold backend; the hot backend is a normal
     /// `InMemoryBackend`.
     fn new(source: &TestSource, cold: InMemoryBackend, hot_cold: bool) -> Result<Self> {
+        Self::with_options(
+            source,
+            cold,
+            hot_cold,
+            &RepositoryOptions::default().no_cache(true),
+        )
+    }
+
+    fn with_options(
+        source: &TestSource,
+        cold: InMemoryBackend,
+        hot_cold: bool,
+        options: &RepositoryOptions,
+    ) -> Result<Self> {
         let cold = Arc::new(cold);
         let hot = hot_cold.then(|| Arc::new(InMemoryBackend::new()));
         let hot_be = hot.clone().map(|hot| -> Arc<dyn WriteBackend> { hot });
         let be = RepositoryBackends::new(cold.clone(), hot_be);
-        let options = RepositoryOptions::default().no_cache(true);
-        let repo = Repository::new(&options, &be)?
+        let repo = Repository::new(options, &be)?
             .init(
                 &Credentials::password("test"),
                 &KeyOptions::default(),
@@ -134,6 +149,27 @@ impl TestRepo {
     /// All pack ids in the cold repository
     fn packs(&self) -> Result<BTreeSet<Id>> {
         Ok(self.cold.list(FileType::Pack)?.into_iter().collect())
+    }
+
+    /// The blobs of all index entries, by pack id
+    fn index_blobs(&self) -> Result<BTreeMap<PackId, Vec<Vec<IndexBlob>>>> {
+        Ok(self
+            .index_entries()?
+            .into_iter()
+            .map(|(id, entries)| (id, entries.into_iter().map(|e| e.blobs).collect()))
+            .collect())
+    }
+
+    /// Remove all index files from the cold and the hot repository
+    fn remove_index_files(&self) -> Result<()> {
+        let (cold, hot) = self.index_files()?;
+        for id in cold {
+            self.cold.remove(FileType::Index, &id, true)?;
+        }
+        for id in hot {
+            self.hot().remove(FileType::Index, &id, true)?;
+        }
+        Ok(())
     }
 
     fn check(&self) -> Result<()> {
@@ -310,5 +346,128 @@ fn repair_index_removes_invalid_pack(
 
     assert!(expected.remove(&PackId::from(pack)).is_some());
     assert_eq!(repo.index_entries()?, expected);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_reads_tree_packs_from_hot(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] use_cache: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let cache = tempdir()?;
+    let options = if use_cache {
+        RepositoryOptions::default().cache_dir(cache.path())
+    } else {
+        RepositoryOptions::default().no_cache(true)
+    };
+    let repo = TestRepo::with_options(&source, InMemoryBackend::new_archive(), true, &options)?;
+    let blobs = repo.index_blobs()?;
+    let tree_packs = repo.tree_packs()?;
+    let data_packs = repo.data_packs()?;
+    assert!(!tree_packs.is_empty() && !data_packs.is_empty());
+
+    // all packs are unindexed now; only data packs are warm in the cold part
+    repo.remove_index_files()?;
+    for id in &data_packs {
+        repo.cold.set_warm(FileType::Pack, id);
+    }
+    repo.cold.clear_requests();
+
+    repo.repo
+        .repair_index(&RepairIndexOptions::default(), false)?;
+
+    assert_eq!(repo.index_blobs()?, blobs);
+    assert_eq!(repo.cold.warm_up_requests(FileType::Pack), data_packs);
+    assert!(repo.cold.reads(FileType::Pack).is_disjoint(&tree_packs));
+    let (cold, hot) = repo.index_files()?;
+    assert_eq!(cold, hot);
+    repo.check()?;
+
+    // --read-all also reads tree packs from the hot part
+    let entries = repo.index_entries()?;
+    repo.cold.clear_requests();
+    repo.repo
+        .repair_index(&RepairIndexOptions::default().read_all(true), false)?;
+    assert_eq!(repo.index_entries()?, entries);
+    assert_eq!(repo.cold.warm_up_requests(FileType::Pack), data_packs);
+    assert!(repo.cold.reads(FileType::Pack).is_disjoint(&tree_packs));
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_aborts_if_tree_pack_is_only_hot(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    let pack = *repo.tree_packs()?.first().unwrap();
+    repo.cold.remove(FileType::Pack, &pack, false)?;
+    let state = repo.index_state()?;
+
+    for read_all in [false, true] {
+        let err = repo
+            .repo
+            .repair_index(
+                &RepairIndexOptions::default()
+                    .read_all(read_all)
+                    .skip_unreadable(true),
+                false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("init --hot-only"), "{err}");
+        assert_eq!(repo.index_state()?, state);
+    }
+    // nothing was warmed up
+    assert!(repo.cold.warm_up_requests(FileType::Pack).is_empty());
+
+    // copying the pack from hot to cold fixes the repository
+    repo.repo.repair_hotcold_packs(false)?;
+    repo.check()?;
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_aborts_if_hot_and_cold_tree_pack_differ(
+    tar_gz_testdata: Result<TestSource>,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    let pack = *repo.tree_packs()?.first().unwrap();
+    let mut content = repo.hot().read_full(FileType::Pack, &pack)?.to_vec();
+    content.extend_from_slice(&[0; 10]);
+    TestRepo::replace_pack(&repo.cold, &pack, content)?;
+    let state = repo.index_state()?;
+
+    let err = repo
+        .repo
+        .repair_index(&RepairIndexOptions::default(), false)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("sizes in hot and cold part differ"),
+        "{err}"
+    );
+    assert_eq!(repo.index_state()?, state);
+    Ok(())
+}
+
+#[rstest]
+fn check_index_reads_tree_packs_from_hot(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    let tree_packs = repo.tree_packs()?;
+    let data_packs = repo.data_packs()?;
+    repo.remove_index_files()?;
+    for id in &data_packs {
+        repo.cold.set_warm(FileType::Pack, id);
+    }
+    repo.cold.clear_requests();
+
+    let TestRepo { repo, cold, .. } = repo;
+    // the index is only built in memory, the index files stay missing
+    let repo = repo.drop_index().to_indexed_checked()?;
+    let snap = repo.get_all_snapshots()?.pop().unwrap();
+    _ = repo.node_from_snapshot_path(&format!("{}:test", snap.id), |_| true)?;
+    assert_eq!(cold.warm_up_requests(FileType::Pack), data_packs);
+    assert!(cold.reads(FileType::Pack).is_disjoint(&tree_packs));
     Ok(())
 }
