@@ -36,7 +36,8 @@ pub struct RepairIndexOptions {
 
     /// Continue if pack headers cannot be read (e.g. packs in cold storage which are not warmed
     /// up). The index entries of these packs are kept unchanged; packs not contained in the index
-    /// stay unindexed. Without this option, `repair index` aborts without modifying the repository.
+    /// stay unindexed. Without this option, `repair index` aborts without modifying the repository
+    /// (in dry-run mode, which does not warm up packs, such packs are only reported).
     #[cfg_attr(feature = "clap", clap(long))]
     pub skip_unreadable: bool,
 
@@ -148,6 +149,7 @@ pub(crate) fn repair_index<S: Open>(
     let headers = read_pack_headers(repo, plan.to_read, !dry_run)?;
     check_hot_invalid(&headers.hot_invalid)?;
     let unreadable = headers.unreadable.len();
+    headers.report_invalid();
 
     let mut new_packs = headers.packs;
     handle_unreadable(
@@ -156,24 +158,10 @@ pub(crate) fn repair_index<S: Open>(
         dry_run,
         &mut new_packs,
     )?;
-    if !headers.invalid.is_empty() {
-        warn!(
-            "found {} pack(s) in the index with invalid header: {}",
-            headers.invalid.len(),
-            format_ids(headers.invalid.iter())
-        );
-    }
-    if !headers.invalid_unindexed.is_empty() {
-        warn!(
-            "{} pack(s) not contained in the index have an invalid header and stay unindexed: {}",
-            headers.invalid_unindexed.len(),
-            format_ids(headers.invalid_unindexed.iter())
-        );
-    }
     check_removals(max_remove, &plan.missing, &headers.invalid)?;
 
     info!(
-        "{}: {} index file(s) to rewrite, {} pack header(s) read ({} unreadable), {} pack(s) removed from the index ({} missing, {} with invalid header), {} duplicate entries removed",
+        "{}: {} index file(s) to rewrite, {} pack header(s) read ({} unreadable{}), {} pack(s) removed from the index ({} missing, {} with invalid header), {} duplicate entries removed",
         if dry_run {
             "would repair index"
         } else {
@@ -182,6 +170,11 @@ pub(crate) fn repair_index<S: Open>(
         changed_index.len(),
         to_read,
         unreadable,
+        if dry_run && unreadable > 0 && !opts.skip_unreadable {
+            ", results for these are NOT confirmed"
+        } else {
+            ""
+        },
         plan.missing.len() + headers.invalid.len(),
         plan.missing.len(),
         headers.invalid.len(),
@@ -264,7 +257,7 @@ fn handle_unreadable(
     let ids = format_ids(unreadable.iter().map(|pack| &pack.id));
     if dry_run && !skip_unreadable {
         warn!(
-            "The headers of {} pack(s) could not be read: {ids}. Packs are not warmed up in dry-run mode, so packs in cold or archive storage may only be readable after warming them up. Without dry-run, these packs are warmed up and repairing the index aborts if they still cannot be read (unless `--skip-unreadable` is used). The following assumes that their index entries are kept.",
+            "The headers of {} pack(s) could not be read: {ids}. Packs are not warmed up in dry-run mode, so the results for these packs are NOT confirmed. Without dry-run, these packs are warmed up first if warm-up is configured or needed by the backend, and repairing the index aborts if they still cannot be read (unless `--skip-unreadable` is used). The following assumes that their index entries are kept.",
             unreadable.len()
         );
     } else if !skip_unreadable {
@@ -306,6 +299,24 @@ struct ReadHeaders {
 }
 
 impl ReadHeaders {
+    /// Log the packs with invalid header
+    fn report_invalid(&self) {
+        if !self.invalid.is_empty() {
+            warn!(
+                "found {} pack(s) in the index with invalid header: {}",
+                self.invalid.len(),
+                format_ids(self.invalid.iter())
+            );
+        }
+        if !self.invalid_unindexed.is_empty() {
+            warn!(
+                "{} pack(s) not contained in the index have an invalid header and stay unindexed: {}",
+                self.invalid_unindexed.len(),
+                format_ids(self.invalid_unindexed.iter())
+            );
+        }
+    }
+
     fn add_invalid(&mut self, pack: &PackToRead, err: Box<RusticError>) {
         warn!(
             "pack {}: invalid pack header: {}",
@@ -459,9 +470,12 @@ fn write_index<S: Open>(
 ) -> RusticResult<()> {
     let be = repo.dbe();
     write_new_index(be, changed_index, packs).map_err(|err| {
-        write_guidance(repo)
-            .into_iter()
-            .fold(err, |err, line| err.append_guidance_line(line))
+        add_hot_only_guidance(
+            repo,
+            err.append_guidance_line(
+                "Writing the repaired index failed. The old index files have not been removed, so no index entry is lost, but the index may contain duplicate entries. Run `repair index` again to remove them.",
+            ),
+        )
     })?;
 
     be.delete_list(
@@ -470,8 +484,11 @@ fn write_index<S: Open>(
         repo.progress_counter("removing old index files..."),
     )
     .map_err(|err| {
-        err.append_guidance_line(
-            "Removing the old index files failed. No index entry is lost, but the index may contain duplicate entries. Run `repair index` again to remove them.",
+        add_hot_only_guidance(
+            repo,
+            err.append_guidance_line(
+                "Removing the old index files failed. No index entry is lost, but the index may contain duplicate entries. Run `repair index` again to remove them.",
+            ),
         )
     })
 }
@@ -494,23 +511,21 @@ fn write_new_index(
     indexer.write().unwrap().finalize()
 }
 
-/// Guidance for errors from writing the new index files
+/// Add guidance about index files which exist only in the hot part of a hot/cold repository
 ///
-/// For hot/cold repositories, files are written to the hot part first. So if writing to the cold
-/// part fails, the hot part may contain index files which are missing in the cold part. We don't
-/// remove them automatically, as they could also belong to a concurrent backup.
-fn write_guidance<S>(repo: &Repository<S>) -> Vec<String> {
-    let mut guidance = vec![
-        "Writing the repaired index failed. The old index files have not been removed, so no index entry is lost, but the index may contain duplicate entries. Run `repair index` again to remove them.".to_string(),
-    ];
+/// Files are written to the hot part first and removed from the cold part first. So if writing to
+/// the cold part or removing from the hot part fails, the hot part may contain index files which
+/// are missing in the cold part. We don't remove them automatically, as they could also belong to
+/// a concurrent operation.
+fn add_hot_only_guidance<S>(repo: &Repository<S>, err: Box<RusticError>) -> Box<RusticError> {
     let Some(be_hot) = &repo.be_hot else {
-        return guidance;
+        return err;
     };
     let (Ok(hot), Ok(cold)) = (
         be_hot.list(FileType::Index),
         repo.be_cold.list(FileType::Index),
     ) else {
-        return guidance;
+        return err;
     };
     let cold: HashSet<_> = cold.into_iter().collect();
     let only_hot: Vec<_> = hot
@@ -518,13 +533,13 @@ fn write_guidance<S>(repo: &Repository<S>) -> Vec<String> {
         .filter(|id| !cold.contains(id))
         .map(|id| id.to_string())
         .collect();
-    if !only_hot.is_empty() {
-        guidance.push(format!(
-            "These index files exist only in the hot part of the repository, probably written by this run: {}. They make `rustic check` fail and are not removed by `repair index`. If no backup is running, remove them from the hot part of the repository, then run `repair index` again.",
-            only_hot.join(", ")
-        ));
+    if only_hot.is_empty() {
+        return err;
     }
-    guidance
+    err.append_guidance_line(format!(
+        "These index files exist only in the hot part of the repository, probably left over by this run: {}. They make `rustic check` fail and are not removed by `repair index`. If no other rustic process which writes to the repository (e.g. backup, prune, forget, copy or repair) is running, remove them from the hot part of the repository, then run `repair index` again.",
+        only_hot.join(", ")
+    ))
 }
 
 /// A pack file whose header needs to be read

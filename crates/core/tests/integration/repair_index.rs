@@ -1016,3 +1016,34 @@ fn repair_index_prefers_unmarked_over_to_recover(
     }
     Ok(())
 }
+
+#[rstest]
+fn repair_index_reports_hot_only_index_files_if_removing_fails(
+    tar_gz_testdata: Result<TestSource>,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_cold(), true)?;
+    let entries = repo.index_entries()?;
+    // removing index files from the hot part fails, the cold part is removed before
+    repo.hot().fail_removes_after(FileType::Index, Some(0));
+
+    let opts = RepairIndexOptions::default().read_all(true);
+    let err = repo.repo.repair_index(&opts, false).unwrap_err();
+    let (cold, hot) = repo.index_files()?;
+    let only_hot: Vec<_> = hot.difference(&cold).collect();
+    assert_eq!(only_hot.len(), 1);
+    let msg = err.to_string();
+    assert!(msg.contains("exist only in the hot part"), "{err}");
+    assert!(msg.contains(&only_hot[0].to_string()), "{err}");
+    assert_eq!(repo.index_entries()?, entries);
+
+    // following the guidance repairs the repository
+    repo.hot().fail_removes_after(FileType::Index, None);
+    repo.hot().remove(FileType::Index, only_hot[0], true)?;
+    repo.repo.repair_index(&opts, false)?;
+    assert_eq!(repo.index_entries()?, entries);
+    let (cold, hot) = repo.index_files()?;
+    assert_eq!(cold, hot);
+    repo.check()?;
+    Ok(())
+}
