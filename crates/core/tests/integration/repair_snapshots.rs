@@ -177,6 +177,7 @@ fn repair_snapshots_aborts_if_tree_pack_is_missing_in_hot(
         assert!(err.contains("could not be read"), "{err}");
         assert!(err.contains("No snapshot has been modified"), "{err}");
         assert!(err.contains("rustic init --hot-only"), "{err}");
+        assert_abort_guidance(&err);
         assert_eq!(snaps.files(SNAPSHOT_INDEX)?, files);
         // Dropping the tree packer writes the new trees of `a`, but they are not in the index
         if dry_run {
@@ -199,6 +200,68 @@ fn repair_snapshots_aborts_if_tree_pack_is_missing_in_hot(
     Ok(())
 }
 
+/// Assert that the guidance of the abort message does not lead to removing intact copies or
+/// to emptying snapshots which can be restored by running backup again
+fn assert_abort_guidance(err: &str) {
+    // a damaged copy in the hot part: replace it by the copy in the cold part
+    assert!(
+        err.contains("copy in the cold part may still be intact"),
+        "{err}"
+    );
+    // removing the pack is the last resort, and backup must be run before `repair snapshots`
+    assert!(err.contains("last resort"), "{err}");
+    assert!(err.contains("loses all trees contained in it"), "{err}");
+    assert!(
+        err.contains("Only if all copies of the pack are lost or damaged"),
+        "{err}"
+    );
+    assert!(
+        err.contains("run backup again before running `repair snapshots`"),
+        "{err}"
+    );
+    assert!(!err.contains("in both parts"), "{err}");
+    assert!(!err.contains("delete it"), "{err}");
+}
+
+/// `repair snapshots` aborts if the copy of a tree pack in the hot part is damaged; replacing it
+/// by the intact copy in the cold part, as advised, repairs the repository without losing data
+#[rstest]
+fn repair_snapshots_aborts_if_hot_copy_is_damaged(
+    tar_gz_testdata: Result<TestSource>,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let snaps = TwoSnapshots::new(&source, InMemoryBackend::new_archive(), true)?;
+    let mut content = snaps
+        .repo
+        .hot()
+        .read_full(FileType::Pack, &snaps.b_pack)?
+        .to_vec();
+    // damage the first blob, keeping the size
+    content[20] ^= 0xff;
+    TestRepo::replace_pack(snaps.repo.hot(), &snaps.b_pack, content)?;
+    let files = snaps.files(SNAPSHOT_INDEX)?;
+
+    for (delete, dry_run) in [(true, true), (true, false)] {
+        let err = snaps.repair(delete, dry_run).unwrap_err().to_string();
+        assert!(err.contains("could not be read"), "{err}");
+        assert_abort_guidance(&err);
+        assert_eq!(snaps.files(SNAPSHOT_INDEX)?, files);
+    }
+
+    // follow the advice: replace the copy in the hot part by the copy in the cold part
+    snaps
+        .repo
+        .hot()
+        .remove(FileType::Pack, &snaps.b_pack, false)?;
+    snaps.repo.cold.set_warm(FileType::Pack, &snaps.b_pack);
+    snaps.repo.repo.repair_hotcold_packs(false)?;
+    snaps.repair(true, false)?;
+    snaps.repo.check()?;
+    // nothing needed to be repaired
+    assert_eq!(snaps.files(&[FileType::Snapshot])?, files[..2].to_vec());
+    Ok(())
+}
+
 /// `repair snapshots` aborts without modifying anything on backend errors
 #[rstest]
 fn repair_snapshots_aborts_on_read_error(tar_gz_testdata: Result<TestSource>) -> Result<()> {
@@ -212,6 +275,7 @@ fn repair_snapshots_aborts_on_read_error(tar_gz_testdata: Result<TestSource>) ->
         let err = snaps.repair(delete, dry_run).unwrap_err().to_string();
         assert!(err.contains(&snaps.b.tree.to_string()), "{err}");
         assert!(err.contains("injected read error"), "{err}");
+        assert_abort_guidance(&err);
         assert!(err.contains("No snapshot has been modified"), "{err}");
         assert_eq!(snaps.files(SNAPSHOT_INDEX)?, files);
     }
