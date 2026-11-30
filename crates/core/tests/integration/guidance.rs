@@ -189,6 +189,8 @@ fn check_tree_pack_only_in_hot(tar_gz_testdata: Result<TestSource>) -> Result<()
     let pack = first_pack(&repo, BlobType::Tree)?;
     repo.cold.remove(FileType::Pack, &pack, false)?;
 
+    // this is an error, so check fails
+    assert!(repo.check().is_err());
     let findings = check_messages(&repo)?;
     assert_no_plain_repair_index(&findings);
     assert!(
