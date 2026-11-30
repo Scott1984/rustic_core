@@ -6,7 +6,7 @@ use log::trace;
 use crate::{
     backend::{FileType, decrypt::DecryptReadBackend},
     blob::{BlobLocation, BlobType},
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorKind, RusticError},
     id::Id,
     impl_repoid,
     repofile::indexfile::{IndexBlob, IndexPack},
@@ -36,8 +36,8 @@ pub(crate) enum PackHeaderReadError {
 }
 
 impl PackHeaderReadError {
-    /// Returns the underlying error
-    pub(crate) fn into_inner(self) -> Box<RusticError> {
+    /// Returns a reference to the underlying error
+    pub(crate) fn as_inner(&self) -> &RusticError {
         match self {
             Self::Unreadable(err) | Self::Invalid(err) => err,
         }
@@ -261,43 +261,17 @@ impl PackHeader {
         Ok(Self(blobs))
     }
 
-    /// Read the pack header directly from a packfile using the backend
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `id` - The id of the packfile
-    /// * `size_hint` - The size hint for the pack header
-    /// * `pack_size` - The size of the packfile
-    /// * `cacheable` - Whether the pack is cacheable, i.e. read from the hot part of a hot/cold repository
-    ///
-    /// # Errors
-    ///
-    /// * If the pack file could not be read from the backend
-    /// * If reading the binary representation failed
-    /// * If the header length is too large
-    /// * If the header length does not match the header contents
-    /// * If the pack size computed from the header does not match the real pack file size
-    pub(crate) fn from_file(
-        be: &impl DecryptReadBackend,
-        id: PackId,
-        size_hint: Option<u32>,
-        pack_size: u32,
-        cacheable: bool,
-    ) -> RusticResult<Self> {
-        Self::read_from_file(be, id, size_hint, pack_size, cacheable)
-            .map_err(PackHeaderReadError::into_inner)
-    }
-
     /// Read the pack header directly from a packfile using the backend and classify errors
     ///
+    /// Note: `be` must read the pack file from the intended location; pack files are always read
+    /// as non-cacheable.
+    ///
     /// # Arguments
     ///
     /// * `be` - The backend to use
     /// * `id` - The id of the packfile
     /// * `size_hint` - The size hint for the pack header
     /// * `pack_size` - The size of the packfile
-    /// * `cacheable` - Whether the pack is cacheable, i.e. read from the hot part of a hot/cold repository
     ///
     /// # Errors
     ///
@@ -309,13 +283,12 @@ impl PackHeader {
         id: PackId,
         size_hint: Option<u32>,
         pack_size: u32,
-        cacheable: bool,
     ) -> Result<Self, PackHeaderReadError> {
         use PackHeaderReadError::{Invalid, Unreadable};
 
         let read = |offset: u32, length: u32| {
             let data = be
-                .read_partial(FileType::Pack, &id, cacheable, offset, length)
+                .read_partial(FileType::Pack, &id, false, offset, length)
                 .map_err(Unreadable)?;
             if data.len() != length as usize {
                 // the backend returned less (or more) data than requested; this is not a
@@ -508,7 +481,7 @@ mod tests {
 
     fn read_header(be: MockBackend, size_hint: Option<u32>, pack_size: u32) -> PackHeaderReadError {
         let be = DecryptBackend::new(Arc::new(be), Key::new());
-        PackHeader::read_from_file(&be, PackId::default(), size_hint, pack_size, false)
+        PackHeader::read_from_file(&be, PackId::default(), size_hint, pack_size)
             .expect_err("reading the header should fail")
     }
 

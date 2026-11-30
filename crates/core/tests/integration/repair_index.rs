@@ -688,3 +688,120 @@ fn repair_index_resolves_duplicates_like_prune(
     }
     Ok(())
 }
+
+/// Flip a byte within the pack header of the given pack in the given backend
+fn damage_pack_header(be: &InMemoryBackend, id: &Id) -> Result<()> {
+    let mut content = be.read_full(FileType::Pack, id)?.to_vec();
+    let len = content.len();
+    content[len - 10] ^= 0xff;
+    TestRepo::replace_pack(be, id, content)
+}
+
+/// All files in the given directory and its subdirectories
+fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(files_in(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[rstest]
+fn repair_index_aborts_if_hot_copy_is_damaged(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    repo.cold.set_all_warm(FileType::Pack);
+    let pack = *repo.tree_packs()?.first().unwrap();
+    damage_pack_header(repo.hot(), &pack)?;
+    let state = repo.index_state()?;
+
+    for max_remove in [None, Some(100)] {
+        let opts = RepairIndexOptions::default()
+            .read_all(true)
+            .max_remove(max_remove);
+        let err = repo.repo.repair_index(&opts, false).unwrap_err();
+        assert!(err.to_string().contains("in the hot part"), "{err}");
+        assert!(err.to_string().contains(&pack.to_string()), "{err}");
+        assert_eq!(repo.index_state()?, state);
+    }
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_removes_pack_if_hot_and_cold_copies_are_damaged(
+    tar_gz_testdata: Result<TestSource>,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    repo.cold.set_all_warm(FileType::Pack);
+    let pack = *repo.tree_packs()?.first().unwrap();
+    damage_pack_header(repo.hot(), &pack)?;
+    damage_pack_header(&repo.cold, &pack)?;
+    repo.cold.set_warm(FileType::Pack, &pack);
+    let state = repo.index_state()?;
+
+    let opts = RepairIndexOptions::default().read_all(true);
+    let err = repo.repo.repair_index(&opts, false).unwrap_err();
+    assert!(err.to_string().contains("--max-remove 1"), "{err}");
+    assert_eq!(repo.index_state()?, state);
+
+    repo.repo.repair_index(&opts.max_remove(Some(1)), false)?;
+    let mut expected = state.entries;
+    assert!(expected.remove(&PackId::from(pack)).is_some());
+    assert_eq!(repo.index_entries()?, expected);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_ignores_damaged_cache(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let cache = tempdir()?;
+    let options = RepositoryOptions::default().cache_dir(cache.path());
+    let repo = TestRepo::with_options(&source, InMemoryBackend::new_archive(), true, &options)?;
+    repo.cold.set_all_warm(FileType::Pack);
+    let tree_packs: BTreeSet<_> = repo
+        .tree_packs()?
+        .into_iter()
+        .map(|id| id.to_hex().to_string())
+        .collect();
+    let mut damaged = 0;
+    for file in files_in(cache.path()) {
+        if tree_packs.contains(&file.file_name().unwrap().to_string_lossy().to_string()) {
+            let mut content = std::fs::read(&file)?;
+            let len = content.len();
+            content[len - 10] ^= 0xff;
+            std::fs::write(&file, content)?;
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0, "precondition: tree packs should be cached");
+    let entries = repo.index_entries()?;
+
+    repo.repo
+        .repair_index(&RepairIndexOptions::default().read_all(true), false)?;
+    assert_eq!(repo.index_entries()?, entries);
+    Ok(())
+}
+
+#[rstest]
+fn check_index_falls_back_to_cold_if_hot_copy_is_damaged(
+    tar_gz_testdata: Result<TestSource>,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    repo.cold.set_all_warm(FileType::Pack);
+    let pack = *repo.tree_packs()?.first().unwrap();
+    damage_pack_header(repo.hot(), &pack)?;
+    repo.remove_index_files()?;
+
+    let TestRepo { repo, .. } = repo;
+    let repo = repo.drop_index().to_indexed_checked()?;
+    let snap = repo.get_all_snapshots()?.pop().unwrap();
+    _ = repo.node_from_snapshot_path(&format!("{}:test", snap.id), |_| true)?;
+    Ok(())
+}

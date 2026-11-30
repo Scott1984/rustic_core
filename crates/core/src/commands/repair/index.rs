@@ -11,7 +11,7 @@ use std::{
 use crate::{
     backend::{
         FileType, ReadBackend,
-        decrypt::{DecryptReadBackend, DecryptWriteBackend},
+        decrypt::{DecryptBackend, DecryptReadBackend, DecryptWriteBackend},
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
@@ -142,17 +142,9 @@ pub(crate) fn repair_index<S: Open>(
         .unwrap_or_else(|| if repo.be_hot.is_some() { 0 } else { usize::MAX });
     check_removals(max_remove, &plan.missing, &[])?;
 
-    // only packs read from the cold part need to be warmed up
-    repo.warm_up_wait(
-        plan.to_read
-            .iter()
-            .filter(|pack| !pack.hot)
-            .map(|pack| pack.id)
-            .collect::<Vec<_>>()
-            .into_iter(),
-    )?;
     let to_read = plan.to_read.len();
     let headers = read_pack_headers(repo, plan.to_read)?;
+    check_hot_invalid(&headers.hot_invalid)?;
     let unreadable = headers.unreadable.len();
 
     let mut new_packs = headers.packs;
@@ -218,6 +210,19 @@ fn check_blocked(blocked: &[BlockedPack]) -> RusticResult<()> {
     .attach_context("details", details))
 }
 
+/// Abort if there are packs whose copy in the hot part is damaged while the copy in the cold part is valid
+fn check_hot_invalid(hot_invalid: &[IndexPack]) -> RusticResult<()> {
+    if hot_invalid.is_empty() {
+        return Ok(());
+    }
+    Err(RusticError::new(
+        ErrorKind::Repository,
+        "The copies of `{count}` pack(s) in the hot part of the repository are damaged, but the copies in the cold part are valid: {ids}. The repository has NOT been modified. Remove the damaged copies from the hot part of the repository and retry. For packs contained in the index, `rustic init --hot-only` copies packs missing in the hot part from the cold part (it does not replace damaged copies which have the correct size).",
+    )
+    .attach_context("count", hot_invalid.len().to_string())
+    .attach_context("ids", format_ids(hot_invalid.iter().map(|pack| &pack.id))))
+}
+
 /// Abort if more than `max_remove` packs would be removed from the index
 fn check_removals(max_remove: usize, missing: &[PackId], invalid: &[PackId]) -> RusticResult<()> {
     let count = missing.len() + invalid.len();
@@ -273,20 +278,78 @@ fn handle_unreadable(
 struct ReadHeaders {
     /// The index entries of the packs whose header was read successfully
     packs: Vec<IndexPack>,
+    /// The index entries of the packs whose copy in the hot part is damaged, read from the cold part
+    hot_invalid: Vec<IndexPack>,
     /// The packs contained in the index whose header is invalid
     invalid: Vec<PackId>,
     /// The packs not contained in the index whose header is invalid
     invalid_unindexed: Vec<PackId>,
     /// The packs whose header could not be read
     unreadable: Vec<PackToRead>,
+    /// The first error for an invalid or unreadable pack
+    first_error: Option<Box<RusticError>>,
 }
 
-/// Read the headers of the given packs and classify the results
+impl ReadHeaders {
+    fn add_invalid(&mut self, pack: &PackToRead, err: Box<RusticError>) {
+        warn!(
+            "pack {}: invalid pack header: {}",
+            pack.id,
+            err.display_log()
+        );
+        if pack.old.is_some() {
+            self.invalid.push(pack.id);
+        } else {
+            self.invalid_unindexed.push(pack.id);
+        }
+        _ = self.first_error.get_or_insert(err);
+    }
+
+    fn add_unreadable(&mut self, pack: PackToRead, err: Box<RusticError>) {
+        if self.unreadable.len() < MAX_IDS_SHOWN {
+            warn!(
+                "pack {}: cannot read pack header: {}",
+                pack.id,
+                err.display_log()
+            );
+        } else {
+            debug!(
+                "pack {}: cannot read pack header: {}",
+                pack.id,
+                err.display_log()
+            );
+        }
+        self.unreadable.push(pack);
+        _ = self.first_error.get_or_insert(err);
+    }
+}
+
+/// Warm up the packs to read from the cold part, read the headers of the given packs and classify the results
+///
+/// Packs to be read from the hot part of a hot/cold repository are read directly from the hot
+/// backend (bypassing the local cache). If this fails, they are read from the cold part. If the
+/// copy in the cold part is valid while the copy in the hot part is invalid, the pack is reported
+/// in [`ReadHeaders::hot_invalid`].
 fn read_pack_headers<S: Open>(
     repo: &Repository<S>,
     packs: Vec<PackToRead>,
 ) -> RusticResult<ReadHeaders> {
     let be = repo.dbe();
+    let be_hot = repo
+        .be_hot
+        .as_ref()
+        .map(|be_hot| DecryptBackend::new(be_hot.clone(), *be.key()));
+
+    // only packs read from the cold part need to be warmed up
+    repo.warm_up_wait(
+        packs
+            .iter()
+            .filter(|pack| !pack.hot)
+            .map(|pack| pack.id)
+            .collect::<Vec<_>>()
+            .into_iter(),
+    )?;
+
     let p = repo.progress_counter("reading pack headers");
     p.set_length(packs.len().try_into().map_err(|err| {
         RusticError::with_source(
@@ -297,31 +360,71 @@ fn read_pack_headers<S: Open>(
         .attach_context("length", packs.len().to_string())
     })?);
     let mut result = ReadHeaders::default();
+    let mut retry_cold = Vec::new();
     for pack in packs {
         let id = pack.id;
         debug!("reading pack {id}...");
-        match PackHeader::read_from_file(be, id, pack.size_hint, pack.size, pack.hot) {
+        let header = match (&be_hot, pack.hot) {
+            (Some(be_hot), true) => {
+                PackHeader::read_from_file(be_hot, id, pack.size_hint, pack.size)
+            }
+            _ => PackHeader::read_from_file(be, id, pack.size_hint, pack.size),
+        };
+        match header {
             Ok(header) => result.packs.push(pack.into_index_pack(header)),
-            Err(PackHeaderReadError::Invalid(err)) => {
-                warn!("pack {id}: invalid pack header: {}", err.display_log());
-                if pack.old.is_some() {
-                    result.invalid.push(id);
-                } else {
-                    result.invalid_unindexed.push(id);
-                }
+            Err(err) if pack.hot => {
+                warn!(
+                    "pack {id}: cannot read pack header from hot part, trying cold part: {}",
+                    err.as_inner().display_log()
+                );
+                retry_cold.push((pack, err));
             }
-            Err(PackHeaderReadError::Unreadable(err)) => {
-                if result.unreadable.len() < MAX_IDS_SHOWN {
-                    warn!("pack {id}: cannot read pack header: {}", err.display_log());
-                } else {
-                    debug!("pack {id}: cannot read pack header: {}", err.display_log());
-                }
-                result.unreadable.push(pack);
-            }
+            Err(PackHeaderReadError::Invalid(err)) => result.add_invalid(&pack, err),
+            Err(PackHeaderReadError::Unreadable(err)) => result.add_unreadable(pack, err),
         }
         p.inc(1);
     }
     p.finish();
+
+    if !retry_cold.is_empty() {
+        repo.warm_up_wait(
+            retry_cold
+                .iter()
+                .map(|(pack, _)| pack.id)
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )?;
+        let p = repo.progress_counter("reading pack headers from cold part");
+        p.set_length(retry_cold.len() as u64);
+        for (pack, hot_err) in retry_cold {
+            match (
+                PackHeader::read_from_file(be, pack.id, pack.size_hint, pack.size),
+                hot_err,
+            ) {
+                (Ok(header), PackHeaderReadError::Invalid(err)) => {
+                    warn!(
+                        "pack {}: copy in hot part is damaged, copy in cold part is valid: {}",
+                        pack.id,
+                        err.display_log()
+                    );
+                    result.hot_invalid.push(pack.into_index_pack(header));
+                }
+                (Ok(header), PackHeaderReadError::Unreadable(_)) => {
+                    result.packs.push(pack.into_index_pack(header));
+                }
+                (Err(PackHeaderReadError::Invalid(err)), PackHeaderReadError::Invalid(_)) => {
+                    result.add_invalid(&pack, err);
+                }
+                // the copy in the hot part may be valid, so don't consider the pack as invalid
+                (Err(PackHeaderReadError::Invalid(_)), PackHeaderReadError::Unreadable(err))
+                | (Err(PackHeaderReadError::Unreadable(err)), _) => {
+                    result.add_unreadable(pack, err);
+                }
+            }
+            p.inc(1);
+        }
+        p.finish();
+    }
     Ok(result)
 }
 
@@ -659,38 +762,11 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     }
     p.finish();
 
-    let pack_read_header = checker.into_plan().to_read;
-    // only packs read from the cold part need to be warmed up
-    repo.warm_up_wait(
-        pack_read_header
-            .iter()
-            .filter(|pack| !pack.hot)
-            .map(|pack| pack.id)
-            .collect::<Vec<_>>()
-            .into_iter(),
-    )?;
-
-    let p = repo.progress_counter("reading pack headers");
-
-    p.set_length(pack_read_header.len().try_into().map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::Internal,
-            "Failed to convert `pack_read_header` length `{length}`  to u64.",
-            err,
-        )
-        .attach_context("length", pack_read_header.len().to_string())
-    })?);
-
-    let index_packs: Vec<_> = pack_read_header
-        .into_iter()
-        .map(|pack| {
-            debug!("reading pack {}...", pack.id);
-            let header = PackHeader::from_file(be, pack.id, pack.size_hint, pack.size, pack.hot)?;
-            p.inc(1);
-            Ok(pack.into_index_pack(header))
-        })
-        .collect::<RusticResult<_>>()?;
-    p.finish();
+    let headers = read_pack_headers(repo, checker.into_plan().to_read)?;
+    if let Some(err) = headers.first_error {
+        return Err(err);
+    }
+    let index_packs = headers.packs.into_iter().chain(headers.hot_invalid);
 
     collector.extend(index_packs);
     Ok(GlobalIndex::new_from_index(collector.into_index()))
