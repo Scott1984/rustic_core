@@ -36,6 +36,19 @@ mod constants {
     pub(super) const DEFAULT_RETRY: usize = 5;
 }
 
+/// Create the error returned when the lister fails to deliver an entry.
+///
+/// Listing must not silently return a partial result, so any error while iterating
+/// the entries aborts the whole listing.
+fn listing_entry_error(tpe: FileType, err: opendal::Error) -> Box<RusticError> {
+    RusticError::with_source(
+        ErrorKind::Backend,
+        "Listing entries of `{type}` failed in the backend.",
+        err,
+    )
+    .attach_context("type", tpe.to_string())
+}
+
 /// `OpenDALBackend` contains a wrapper around an blocking operator of the `OpenDAL` library.
 #[derive(Clone, Debug)]
 pub struct OpenDALBackend {
@@ -351,18 +364,19 @@ impl ReadBackend for OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
                     .attach_context("type", tpe.to_string())
             })?;
-        Ok(lister
+        lister
             .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                let metadata = entry.metadata();
-                if !metadata.is_file() {
-                    return None;
-                }
-                Id::parse_some(entry.name(), tpe)
+                r.map_err(|err| listing_entry_error(tpe, err))
+                    .map(|entry| {
+                        let metadata = entry.metadata();
+                        if !metadata.is_file() {
+                            return None;
+                        }
+                        Id::parse_some(entry.name(), tpe)
+                    })
+                    .transpose()
             })
-            .collect())
+            .collect()
     }
 
     /// Lists all files with their size of the given type.
@@ -407,22 +421,22 @@ impl ReadBackend for OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
                     .attach_context("type", tpe.to_string())
             })?;
-        let entries = lister
+        lister
             .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                let metadata = entry.metadata();
-                if !metadata.is_file() {
-                    return None;
-                }
-                let name = entry.name();
-                let id = Id::parse_some(name, tpe)?;
-                let length = length(metadata, name, tpe)?;
-                Some((id, length))
+                r.map_err(|err| listing_entry_error(tpe, err))
+                    .map(|entry| {
+                        let metadata = entry.metadata();
+                        if !metadata.is_file() {
+                            return None;
+                        }
+                        let name = entry.name();
+                        let id = Id::parse_some(name, tpe)?;
+                        let length = length(metadata, name, tpe)?;
+                        Some((id, length))
+                    })
+                    .transpose()
             })
-            .collect();
-        Ok(entries)
+            .collect()
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
@@ -744,6 +758,224 @@ mod tests {
             debug.contains("Context:"),
             "Debug should dump context, got: {debug}"
         );
+    }
+
+    /// Test-only layer that makes the lister fail after `fail_after` entries.
+    mod fail_list {
+        use opendal::{
+            Capability, Error, ErrorKind, OperationContext, Result,
+            raw::{
+                Layer, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite,
+                RpCreateDir, RpPresign, RpRename, RpStat, Service, ServiceInfo, Servicer, oio,
+            },
+        };
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        pub(super) struct FailListLayer {
+            pub(super) fail_after: usize,
+        }
+
+        impl Layer for FailListLayer {
+            fn apply_service(&self, inner: Servicer) -> Servicer {
+                Arc::new(FailListService {
+                    inner,
+                    fail_after: self.fail_after,
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct FailListService {
+            inner: Servicer,
+            fail_after: usize,
+        }
+
+        struct FailLister {
+            inner: oio::Lister,
+            remaining: usize,
+        }
+
+        impl oio::List for FailLister {
+            async fn next(&mut self) -> Result<Option<oio::Entry>> {
+                if self.remaining == 0 {
+                    return Err(Error::new(ErrorKind::Unexpected, "injected list error"));
+                }
+                self.remaining -= 1;
+                self.inner.next().await
+            }
+        }
+
+        impl Service for FailListService {
+            type Reader = oio::Reader;
+            type Writer = oio::Writer;
+            type Lister = FailLister;
+            type Deleter = oio::Deleter;
+            type Copier = oio::Copier;
+            type Composer = oio::Composer;
+
+            fn info(&self) -> ServiceInfo {
+                self.inner.info()
+            }
+
+            fn capability(&self) -> Capability {
+                self.inner.capability()
+            }
+
+            async fn create_dir(
+                &self,
+                ctx: &OperationContext,
+                path: &str,
+                args: OpCreateDir,
+            ) -> Result<RpCreateDir> {
+                self.inner.create_dir(ctx, path, args).await
+            }
+
+            async fn stat(
+                &self,
+                ctx: &OperationContext,
+                path: &str,
+                args: OpStat,
+            ) -> Result<RpStat> {
+                self.inner.stat(ctx, path, args).await
+            }
+
+            fn read(
+                &self,
+                ctx: &OperationContext,
+                path: &str,
+                args: OpRead,
+            ) -> Result<Self::Reader> {
+                self.inner.read(ctx, path, args)
+            }
+
+            fn write(
+                &self,
+                ctx: &OperationContext,
+                path: &str,
+                args: OpWrite,
+            ) -> Result<Self::Writer> {
+                self.inner.write(ctx, path, args)
+            }
+
+            fn delete(&self, ctx: &OperationContext) -> Result<Self::Deleter> {
+                self.inner.delete(ctx)
+            }
+
+            fn list(
+                &self,
+                ctx: &OperationContext,
+                path: &str,
+                args: OpList,
+            ) -> Result<Self::Lister> {
+                Ok(FailLister {
+                    inner: self.inner.list(ctx, path, args)?,
+                    remaining: self.fail_after,
+                })
+            }
+
+            fn copy(
+                &self,
+                ctx: &OperationContext,
+                from: &str,
+                to: &str,
+                args: OpCopy,
+            ) -> Result<Self::Copier> {
+                self.inner.copy(ctx, from, to, args)
+            }
+
+            async fn rename(
+                &self,
+                ctx: &OperationContext,
+                from: &str,
+                to: &str,
+                args: OpRename,
+            ) -> Result<RpRename> {
+                self.inner.rename(ctx, from, to, args).await
+            }
+
+            async fn presign(
+                &self,
+                ctx: &OperationContext,
+                path: &str,
+                args: OpPresign,
+            ) -> Result<RpPresign> {
+                self.inner.presign(ctx, path, args).await
+            }
+        }
+    }
+
+    /// Create an in-memory backend whose lister fails after `fail_after` entries.
+    fn memory_backend_failing_list_after(fail_after: usize) -> Result<OpenDALBackend> {
+        let _guard = runtime().enter();
+        let operator = opendal::Operator::via_iter("memory", BTreeMap::<String, String>::new())?
+            .layer(fail_list::FailListLayer { fail_after });
+        Ok(OpenDALBackend {
+            operator: Operator::new(operator)?,
+        })
+    }
+
+    /// Write `count` files of type `tpe` with valid ids plus one file with a non-id name.
+    fn write_files(be: &OpenDALBackend, tpe: FileType, count: usize) -> Result<Vec<Id>> {
+        let ids: Vec<_> = (0..count).map(|_| Id::random()).collect();
+        for id in &ids {
+            be.write_bytes(
+                tpe,
+                id,
+                false,
+                BytesList::from(Bytes::from_static(b"content")),
+            )?;
+        }
+        _ = be
+            .operator
+            .write(&format!("{}/not-an-id", tpe.dirname()), b"x".to_vec())?;
+        Ok(ids)
+    }
+
+    #[rstest]
+    #[case(FileType::Snapshot)]
+    #[case(FileType::Index)]
+    #[case(FileType::Pack)]
+    fn list_skips_non_ids_without_errors(#[case] tpe: FileType) -> Result<()> {
+        let be = memory_backend_failing_list_after(usize::MAX)?;
+        let mut ids = write_files(&be, tpe, 3)?;
+        ids.sort_unstable();
+
+        let mut listed = be.list(tpe)?;
+        listed.sort_unstable();
+        assert_eq!(listed, ids);
+
+        let mut listed_with_size = be.list_with_size(tpe)?;
+        listed_with_size.sort_unstable();
+        let expected: Vec<_> = ids.iter().map(|id| (*id, 7)).collect();
+        assert_eq!(listed_with_size, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(FileType::Snapshot)]
+    #[case(FileType::Index)]
+    #[case(FileType::Pack)]
+    fn list_fails_on_lister_error(#[case] tpe: FileType) -> Result<()> {
+        let be = memory_backend_failing_list_after(2)?;
+        _ = write_files(&be, tpe, 5)?;
+
+        let err = be.list(tpe).unwrap_err();
+        assert_eq!(err.context_value("type"), Some(tpe.to_string().as_str()));
+        assert!(
+            err.source()
+                .is_some_and(|source| source.to_string().contains("injected list error")),
+            "unexpected error: {err}"
+        );
+
+        let err = be.list_with_size(tpe).unwrap_err();
+        assert_eq!(err.context_value("type"), Some(tpe.to_string().as_str()));
+        assert!(
+            err.source()
+                .is_some_and(|source| source.to_string().contains("injected list error")),
+            "unexpected error: {err}"
+        );
+        Ok(())
     }
 }
 
