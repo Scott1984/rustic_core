@@ -805,3 +805,90 @@ fn check_index_falls_back_to_cold_if_hot_copy_is_damaged(
     _ = repo.node_from_snapshot_path(&format!("{}:test", snap.id), |_| true)?;
     Ok(())
 }
+
+/// Where writing the repaired index fails
+#[derive(Debug, Clone, Copy)]
+enum WriteFailure {
+    /// writing the first index file (the modified index file)
+    FirstWrite,
+    /// writing the second index file (the index file containing the re-read packs)
+    SecondWrite,
+    /// removing the old index file
+    Remove,
+}
+
+#[rstest]
+fn repair_index_does_not_lose_entries_if_writing_fails(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(
+        WriteFailure::FirstWrite,
+        WriteFailure::SecondWrite,
+        WriteFailure::Remove
+    )]
+    failure: WriteFailure,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), false)?;
+    let opts = BackupOptions::default().as_path(PathBuf::from_str("test")?);
+
+    // mark packs for deletion, so that the index contains marked and unmarked packs
+    let paths = PathList::from_iter(Some(source.path().join("0/0/9/2")));
+    let snap = repo.repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let first: Vec<_> = repo
+        .repo
+        .get_all_snapshots()?
+        .into_iter()
+        .filter(|s| s.id != snap.id)
+        .map(|s| s.id)
+        .collect();
+    repo.repo.delete_snapshots(&first)?;
+    let prune_opts = PruneOptions::default();
+    let plan = repo.repo.prune_plan(&prune_opts)?;
+    repo.repo.prune(&prune_opts, plan)?;
+    let marked = *repo
+        .index_entries()?
+        .iter()
+        .find(|(_, e)| e[0].list == "packs_to_delete")
+        .expect("precondition: prune should have marked packs for deletion")
+        .0;
+    let index_files = repo.index_files()?.0;
+
+    // another backup with an index file which we remove => its packs are unindexed
+    let paths = PathList::from_iter(Some(source.path().join("0/0/9/3")));
+    let _ = repo.repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let mut expected = repo.index_blobs()?;
+    for id in repo.index_files()?.0.difference(&index_files) {
+        repo.cold.remove(FileType::Index, id, true)?;
+    }
+    // remove a marked pack => the index file containing it is modified
+    repo.cold.remove(FileType::Pack, &marked, false)?;
+    assert!(expected.remove(&marked).is_some());
+    let entries = repo.index_entries()?;
+
+    match failure {
+        WriteFailure::FirstWrite => repo.cold.fail_writes_after(FileType::Index, Some(0)),
+        WriteFailure::SecondWrite => repo.cold.fail_writes_after(FileType::Index, Some(1)),
+        WriteFailure::Remove => repo.cold.fail_removes_after(FileType::Index, Some(0)),
+    }
+    assert!(
+        repo.repo
+            .repair_index(&RepairIndexOptions::default(), false)
+            .is_err()
+    );
+    // no index entry was lost
+    let after_failure = repo.index_entries()?;
+    for id in entries.keys() {
+        assert!(after_failure.contains_key(id), "entry for pack {id} lost");
+    }
+
+    // repairing again converges
+    repo.cold.fail_writes_after(FileType::Index, None);
+    repo.cold.fail_removes_after(FileType::Index, None);
+    repo.repo
+        .repair_index(&RepairIndexOptions::default(), false)?;
+    let blobs = repo.index_blobs()?;
+    assert!(blobs.values().all(|e| e.len() == 1));
+    assert_eq!(blobs, expected);
+    repo.check()?;
+    Ok(())
+}
