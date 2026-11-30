@@ -14,7 +14,7 @@ use rustic_core::{
     BackupOptions, CheckOptions, ConfigOptions, Credentials, FileType, Id, IndexedIdsStatus,
     KeyOptions, PathList, PruneOptions, ReadBackend, RepairIndexOptions, Repository,
     RepositoryBackends, RepositoryOptions, WriteBackend,
-    jiff::Timestamp,
+    jiff::{Span, Timestamp},
     repofile::{IndexBlob, IndexFile, PackId, SnapshotFile, SnapshotId},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -938,5 +938,81 @@ fn repair_index_reports_hot_only_index_files_if_writing_fails(
     let (cold, hot) = repo.index_files()?;
     assert_eq!(cold, hot);
     repo.check()?;
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_prefers_unmarked_over_to_recover(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(false, true)] read_all: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    // The order in which index files are read is random, so repeat a few times
+    for _ in 0..8 {
+        let repo = TestRepo::new(&source, InMemoryBackend::new(), false)?;
+        let read_files = |tpe| -> Result<Vec<(Id, Vec<u8>)>> {
+            repo.cold
+                .list(tpe)?
+                .into_iter()
+                .map(|id| Ok((id, repo.cold.read_full(tpe, &id)?.to_vec())))
+                .collect()
+        };
+        let write_files = |tpe, files: &[(Id, Vec<u8>)]| -> Result<()> {
+            for (id, content) in files {
+                repo.cold
+                    .write_bytes(tpe, id, true, content.clone().into())?;
+            }
+            Ok(())
+        };
+        let prune = |opts: &PruneOptions| -> Result<()> {
+            let plan = repo.repo.prune_plan(opts)?;
+            repo.repo.prune(opts, plan)?;
+            Ok(())
+        };
+        let snapshots = read_files(FileType::Snapshot)?;
+
+        // mark packs for deletion, then use them again so that prune marks them for recovery
+        let opts = BackupOptions::default().as_path(PathBuf::from_str("test")?);
+        let paths = PathList::from_iter(Some(source.path().join("0/0/9/2")));
+        let _ = repo.repo.backup(&opts, &paths, SnapshotFile::default())?;
+        let ids: Vec<_> = snapshots
+            .iter()
+            .map(|(id, _)| SnapshotId::from(*id))
+            .collect();
+        repo.repo.delete_snapshots(&ids)?;
+        prune(&PruneOptions::default())?;
+        write_files(FileType::Snapshot, &snapshots)?;
+        prune(&PruneOptions::default())?;
+        let recover_index = read_files(FileType::Index)?;
+        assert!(
+            repo.index_entries()?
+                .values()
+                .any(|e| e[0].list == "packs_to_recover")
+        );
+
+        // prune recovers the packs, but is interrupted before removing the old index files
+        prune(&PruneOptions::default().keep_marked(Span::new()))?;
+        write_files(FileType::Index, &recover_index)?;
+        let entries = repo.index_entries()?;
+        let duplicated: Vec<_> = entries
+            .iter()
+            .filter(|(_, e)| {
+                e.iter().any(|e| e.list == "packs")
+                    && e.iter().any(|e| e.list == "packs_to_recover")
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(!duplicated.is_empty());
+
+        repo.repo
+            .repair_index(&RepairIndexOptions::default().read_all(read_all), false)?;
+
+        let entries = repo.index_entries()?;
+        for id in duplicated {
+            assert_eq!(entries[&id].len(), 1, "pack {id}");
+            assert_eq!(entries[&id][0].list, "packs", "pack {id}");
+        }
+        repo.check()?;
+    }
     Ok(())
 }

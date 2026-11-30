@@ -18,7 +18,7 @@ use crate::{
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
     repofile::{
         IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef,
-        indexfile::{IndexMarkType, duplicate_precedence},
+        indexfile::IndexMarkType,
         packfile::{PackHeaderReadError, PackId},
     },
     repository::{Open, Repository},
@@ -568,23 +568,46 @@ struct BlockedPack {
     reason: &'static str,
 }
 
+/// The precedence of an index entry if a pack is contained multiple times in the index
+type Precedence = (u8, Option<Timestamp>);
+
+/// The precedence of an index entry if a pack is contained multiple times in the index: Only the
+/// entry with the smallest precedence is kept.
+///
+/// Entries are ordered first by mark (none -> to-recover -> to-delete), then by the earliest time.
+///
+/// Note that this differs from prune, which prefers to-recover over none (to not recover too
+/// early). For `repair index`, duplicates are left over from an interrupted operation and:
+/// - none and to-delete: a parallel backup may use the data, so we have to ignore the to-delete
+/// - none and to-recover: prune already decided to recover the pack (after `keep-marked`), so take
+///   none. Keeping to-recover would hide the blobs from all commands using the index until the
+///   next prune after `keep-marked`.
+/// - to-recover and to-delete: prune decided to recover the pack, so take to-recover
+fn duplicate_precedence(mark: IndexMarkType, time: Option<Timestamp>) -> Precedence {
+    let mark = match mark {
+        IndexMarkType::None => 0,
+        IndexMarkType::Recover => 1,
+        IndexMarkType::Delete => 2,
+    };
+    (mark, time)
+}
+
 /// The entry to keep for a pack contained multiple times in the index
 #[derive(Debug)]
 struct DuplicateEntry {
     /// The precedence of the entry to keep, see [`duplicate_precedence`]
-    precedence: (IndexMarkType, Option<Timestamp>),
+    precedence: Precedence,
     /// Whether the entry to keep was already found
     taken: bool,
 }
 
 /// Finds the entries to keep for packs contained multiple times in the index
 ///
-/// This is independent of the order in which the index files are read and uses the same
-/// precedence as `prune`.
+/// This is independent of the order in which the index files are read.
 #[derive(Debug, Default)]
 struct DuplicateFinder {
     /// The best precedence and the number of entries for each pack
-    packs: HashMap<PackId, ((IndexMarkType, Option<Timestamp>), usize)>,
+    packs: HashMap<PackId, (Precedence, usize)>,
 }
 
 impl DuplicateFinder {
@@ -886,7 +909,7 @@ mod tests {
 
     #[rstest]
     #[case((IndexMarkType::None, Some(2)), (IndexMarkType::Delete, Some(1)), (IndexMarkType::None, Some(2)))]
-    #[case((IndexMarkType::Recover, Some(2)), (IndexMarkType::None, Some(1)), (IndexMarkType::Recover, Some(2)))]
+    #[case((IndexMarkType::Recover, Some(1)), (IndexMarkType::None, Some(2)), (IndexMarkType::None, Some(2)))]
     #[case((IndexMarkType::Recover, Some(2)), (IndexMarkType::Delete, Some(1)), (IndexMarkType::Recover, Some(2)))]
     #[case((IndexMarkType::None, Some(2)), (IndexMarkType::None, Some(1)), (IndexMarkType::None, Some(1)))]
     #[case((IndexMarkType::Delete, Some(2)), (IndexMarkType::Delete, Some(1)), (IndexMarkType::Delete, Some(1)))]

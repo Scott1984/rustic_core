@@ -37,7 +37,7 @@ use crate::{
     },
     repofile::{
         HeaderEntry, IndexBlob, IndexFile, IndexPack, SnapshotFile, SnapshotId,
-        indexfile::{IndexId, IndexMarkType, duplicate_precedence},
+        indexfile::{IndexId, IndexMarkType},
         packfile::PackId,
     },
     repository::{Open, Repository},
@@ -597,9 +597,9 @@ impl PrunePlan {
         // - if we have to-recover together with other states, keep this. It is more safe as none because we could accidentally recover too early.
         // - if we have to-delete and none, the backup may use the data, so we have to ignore the to-delete (which may potentially deleted)
         index_packs.sort_unstable_by(|a, b| {
-            a.id.cmp(&b.id).then(
-                duplicate_precedence(a.mark, a.time).cmp(&duplicate_precedence(b.mark, b.time)),
-            )
+            a.id.cmp(&b.id)
+                .then(a.mark.cmp(&b.mark))
+                .then(a.time.cmp(&b.time))
         });
 
         // Deduplicate by pack id (keeping only the earliest timestamp for duplicates); potentially correcting len and modified flag of the corresponding index_file
