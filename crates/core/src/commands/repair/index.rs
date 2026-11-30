@@ -2,7 +2,7 @@
 use derive_setters::Setters;
 use log::{debug, info, warn};
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Write};
 
 use crate::{
     backend::{
@@ -12,8 +12,9 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
     repofile::{
-        IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef, indexfile::IndexMarkType,
-        packfile::PackId,
+        IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef,
+        indexfile::IndexMarkType,
+        packfile::{PackHeaderReadError, PackId},
     },
     repository::{Open, Repository},
 };
@@ -27,6 +28,29 @@ pub struct RepairIndexOptions {
     /// Read all data packs, i.e. completely re-create the index
     #[cfg_attr(feature = "clap", clap(long))]
     pub read_all: bool,
+
+    /// Continue if pack headers cannot be read (e.g. packs in cold storage which are not warmed
+    /// up). The index entries of these packs are kept unchanged; packs not contained in the index
+    /// stay unindexed. Without this option, `repair index` aborts without modifying the repository.
+    #[cfg_attr(feature = "clap", clap(long))]
+    pub skip_unreadable: bool,
+}
+
+/// Maximum number of pack ids to show in messages
+const MAX_IDS_SHOWN: usize = 10;
+
+/// Format a list of pack ids for messages, showing at most [`MAX_IDS_SHOWN`] ids
+fn format_ids<'a>(ids: impl ExactSizeIterator<Item = &'a PackId>) -> String {
+    let len = ids.len();
+    let mut s = ids
+        .take(MAX_IDS_SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if len > MAX_IDS_SHOWN {
+        _ = write!(s, ", ... ({} more)", len - MAX_IDS_SHOWN);
+    }
+    s
 }
 
 /// Runs the `repair index` command
@@ -81,32 +105,39 @@ pub(crate) fn repair_index<S: Open>(
 
     let pack_read_header = checker.into_pack_to_read();
     repo.warm_up_wait(pack_read_header.iter().map(|pack| pack.id))?;
+    let headers = read_pack_headers(repo, pack_read_header)?;
 
-    let p = repo.progress_counter("reading pack headers");
-    p.set_length(pack_read_header.len().try_into().map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::Internal,
-            "Failed to convert `pack_read_header` length `{length}` to u64.",
-            err,
-        )
-        .attach_context("length", pack_read_header.len().to_string())
-    })?);
-    let mut new_packs = Vec::new();
-    for pack in pack_read_header {
-        let id = pack.id;
-        debug!("reading pack {id}...");
-        match PackHeader::from_file(be, id, pack.size_hint, pack.size) {
-            Err(err) => {
-                warn!(
-                    "error reading pack {id} (-> removing from index): {}",
-                    err.display_log()
-                );
-            }
-            Ok(header) => new_packs.push(pack.into_index_pack(header)),
+    let mut new_packs = headers.packs;
+    if !headers.unreadable.is_empty() {
+        let ids = format_ids(headers.unreadable.iter().map(|pack| &pack.id));
+        if !opts.skip_unreadable {
+            return Err(RusticError::new(
+                ErrorKind::Backend,
+                "The headers of `{count}` pack(s) could not be read: {ids}. The repository has NOT been modified. If these packs are in cold or archive storage, warm them up first (e.g. using `--warm-up-command` and `--warm-up-wait-command`) and retry. Use `--skip-unreadable` to keep the current index entries of these packs and continue.",
+            )
+            .attach_context("count", headers.unreadable.len().to_string())
+            .attach_context("ids", ids));
         }
-        p.inc(1);
+        warn!(
+            "keeping the index entries of {} pack(s) whose header could not be read: {ids}",
+            headers.unreadable.len(),
+        );
+        for pack in headers.unreadable {
+            match pack.old {
+                Some(old) => new_packs.push(old),
+                None => warn!("pack {}: not in index, leaving it unindexed", pack.id),
+            }
+        }
     }
-    p.finish();
+
+    if !headers.invalid.is_empty() {
+        warn!(
+            "{} {} pack(s) with invalid header from the index: {}",
+            if dry_run { "would remove" } else { "removing" },
+            headers.invalid.len(),
+            format_ids(headers.invalid.iter())
+        );
+    }
 
     if dry_run {
         for (index_id, _) in &changed_index {
@@ -115,15 +146,77 @@ pub(crate) fn repair_index<S: Open>(
         return Ok(());
     }
 
-    // Write all new index files before removing the old ones: If we are interrupted, the
-    // repository may contain duplicate index entries, but no index entry is lost.
-    for (_, new_index) in &changed_index {
+    write_index(repo, &changed_index, new_packs)
+}
+
+/// The result of reading pack headers
+#[derive(Debug, Default)]
+struct ReadHeaders {
+    /// The index entries of the packs whose header was read successfully
+    packs: Vec<IndexPack>,
+    /// The packs whose header is invalid
+    invalid: Vec<PackId>,
+    /// The packs whose header could not be read
+    unreadable: Vec<PackToRead>,
+}
+
+/// Read the headers of the given packs and classify the results
+fn read_pack_headers<S: Open>(
+    repo: &Repository<S>,
+    packs: Vec<PackToRead>,
+) -> RusticResult<ReadHeaders> {
+    let be = repo.dbe();
+    let p = repo.progress_counter("reading pack headers");
+    p.set_length(packs.len().try_into().map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::Internal,
+            "Failed to convert `pack_read_header` length `{length}` to u64.",
+            err,
+        )
+        .attach_context("length", packs.len().to_string())
+    })?);
+    let mut result = ReadHeaders::default();
+    for pack in packs {
+        let id = pack.id;
+        debug!("reading pack {id}...");
+        match PackHeader::read_from_file(be, id, pack.size_hint, pack.size) {
+            Ok(header) => result.packs.push(pack.into_index_pack(header)),
+            Err(PackHeaderReadError::Invalid(err)) => {
+                warn!("pack {id}: invalid pack header: {}", err.display_log());
+                result.invalid.push(id);
+            }
+            Err(PackHeaderReadError::Unreadable(err)) => {
+                if result.unreadable.len() < MAX_IDS_SHOWN {
+                    warn!("pack {id}: cannot read pack header: {}", err.display_log());
+                } else {
+                    debug!("pack {id}: cannot read pack header: {}", err.display_log());
+                }
+                result.unreadable.push(pack);
+            }
+        }
+        p.inc(1);
+    }
+    p.finish();
+    Ok(result)
+}
+
+/// Write the changed index files and the index entries of the given packs, then remove the old index files
+///
+/// All new index files are written before the old ones are removed: If we are interrupted, the
+/// repository may contain duplicate index entries, but no index entry is lost.
+fn write_index<S: Open>(
+    repo: &Repository<S>,
+    changed_index: &[(IndexId, IndexFile)],
+    packs: Vec<IndexPack>,
+) -> RusticResult<()> {
+    let be = repo.dbe();
+    for (_, new_index) in changed_index {
         if !new_index.is_empty() {
             _ = be.save_file(new_index)?;
         }
     }
     let indexer = Indexer::new(be.clone()).into_shared();
-    for pack in new_packs {
+    for pack in packs {
         indexer.write().unwrap().add(pack)?;
     }
     indexer.write().unwrap().finalize()?;
@@ -132,9 +225,7 @@ pub(crate) fn repair_index<S: Open>(
         true,
         changed_index.iter().map(|(index_id, _)| index_id),
         repo.progress_counter("removing old index files..."),
-    )?;
-
-    Ok(())
+    )
 }
 
 /// A pack file whose header needs to be read

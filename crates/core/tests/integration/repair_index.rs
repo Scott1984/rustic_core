@@ -32,6 +32,15 @@ struct Entry {
     blobs: Vec<IndexBlob>,
 }
 
+/// The state of the index in the repository
+#[derive(Debug, PartialEq)]
+struct IndexState {
+    /// The index files in the cold and the hot repository
+    files: (BTreeSet<Id>, BTreeSet<Id>),
+    /// All index entries
+    entries: BTreeMap<PackId, Vec<Entry>>,
+}
+
 struct TestRepo {
     repo: Repo,
     cold: Arc<InMemoryBackend>,
@@ -91,6 +100,35 @@ impl TestRepo {
             }
         }
         Ok(entries)
+    }
+
+    fn index_state(&self) -> Result<IndexState> {
+        Ok(IndexState {
+            files: self.index_files()?,
+            entries: self.index_entries()?,
+        })
+    }
+
+    fn hot(&self) -> &InMemoryBackend {
+        self.hot.as_ref().expect("hot/cold repository")
+    }
+
+    /// The ids of all tree packs, i.e. the packs in the hot repository
+    fn tree_packs(&self) -> Result<BTreeSet<Id>> {
+        Ok(self.hot().list(FileType::Pack)?.into_iter().collect())
+    }
+
+    /// The ids of all data packs, i.e. the packs only in the cold repository
+    fn data_packs(&self) -> Result<BTreeSet<Id>> {
+        let tree_packs = self.tree_packs()?;
+        Ok(self.packs()?.difference(&tree_packs).copied().collect())
+    }
+
+    /// Replace the content of the given pack in the given backend
+    fn replace_pack(be: &InMemoryBackend, id: &Id, content: Vec<u8>) -> Result<()> {
+        be.remove(FileType::Pack, id, false)?;
+        be.write_bytes(FileType::Pack, id, false, content.into())?;
+        Ok(())
     }
 
     /// All pack ids in the cold repository
@@ -167,5 +205,110 @@ fn repair_index_keeps_mark_and_time(
         assert_eq!(cold, hot);
     }
     repo.check()?;
+    Ok(())
+}
+
+/// Replace a data pack in a frozen archive by some content with another size
+fn hot_cold_with_size_mismatch(source: &TestSource) -> Result<(TestRepo, Id)> {
+    let repo = TestRepo::new(source, InMemoryBackend::new_archive(), true)?;
+    let pack = *repo.data_packs()?.first().unwrap();
+    let (_, size) = repo
+        .cold
+        .list_with_size(FileType::Pack)?
+        .into_iter()
+        .find(|(id, _)| id == &pack)
+        .unwrap();
+    TestRepo::replace_pack(&repo.cold, &pack, vec![0; size as usize + 10])?;
+    Ok((repo, pack))
+}
+
+#[rstest]
+fn repair_index_aborts_if_pack_is_not_warm(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(true, false)] dry_run: bool,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let (repo, _) = hot_cold_with_size_mismatch(&source)?;
+    let state = repo.index_state()?;
+
+    let err = repo
+        .repo
+        .repair_index(&RepairIndexOptions::default(), dry_run)
+        .unwrap_err();
+    assert!(err.to_string().contains("--skip-unreadable"), "{err}");
+    assert_eq!(repo.index_state()?, state);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_skip_unreadable_keeps_entries(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let (repo, _) = hot_cold_with_size_mismatch(&source)?;
+    let entries = repo.index_entries()?;
+
+    repo.repo
+        .repair_index(&RepairIndexOptions::default().skip_unreadable(true), false)?;
+
+    assert_eq!(repo.index_entries()?, entries);
+    let (cold, hot) = repo.index_files()?;
+    assert_eq!(cold, hot);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_read_all_aborts_if_not_warm(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new_archive(), true)?;
+    let state = repo.index_state()?;
+
+    assert!(
+        repo.repo
+            .repair_index(&RepairIndexOptions::default().read_all(true), false)
+            .is_err()
+    );
+    assert_eq!(repo.index_state()?, state);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_aborts_on_read_error(tar_gz_testdata: Result<TestSource>) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), false)?;
+    let pack = *repo.packs()?.first().unwrap();
+    let mut content = repo.cold.read_full(FileType::Pack, &pack)?.to_vec();
+    content.extend_from_slice(&[0; 10]);
+    TestRepo::replace_pack(&repo.cold, &pack, content)?;
+    repo.cold.fail_reads_of(FileType::Pack, &pack);
+    let state = repo.index_state()?;
+
+    assert!(
+        repo.repo
+            .repair_index(&RepairIndexOptions::default(), false)
+            .is_err()
+    );
+    assert_eq!(repo.index_state()?, state);
+    Ok(())
+}
+
+#[rstest]
+fn repair_index_removes_invalid_pack(
+    tar_gz_testdata: Result<TestSource>,
+    #[values(10, 1000)] truncate_to: usize,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = TestRepo::new(&source, InMemoryBackend::new(), false)?;
+    let pack = *repo.packs()?.first().unwrap();
+    // truncate the pack, i.e. its size is smaller than the header size given by the index or the
+    // header length field is invalid
+    let mut content = repo.cold.read_full(FileType::Pack, &pack)?.to_vec();
+    content.truncate(truncate_to);
+    TestRepo::replace_pack(&repo.cold, &pack, content)?;
+    let mut expected = repo.index_entries()?;
+
+    repo.repo
+        .repair_index(&RepairIndexOptions::default(), false)?;
+
+    assert!(expected.remove(&PackId::from(pack)).is_some());
+    assert_eq!(repo.index_entries()?, expected);
     Ok(())
 }
