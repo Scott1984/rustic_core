@@ -349,3 +349,439 @@ fn test_backup_unreadable_file_sets_error_count(set_up_repo: Result<RepoOpen>) -
 
     Ok(())
 }
+
+mod max_new_data {
+    use std::{collections::BTreeMap, ffi::OsStr, fs, path::Path, path::PathBuf};
+
+    use anyhow::Result;
+    use bytesize::ByteSize;
+    use rstest::rstest;
+
+    use rustic_core::{
+        BackupOptions, CheckOptions, IndexedTree, LsOptions, ParentOptions, PathList, Repository,
+        RusticResult,
+        repofile::{Metadata, Node, NodeType, SnapshotFile},
+    };
+
+    use super::super::{RepoOpen, set_up_repo};
+
+    /// Writes `len` pseudo-random bytes derived from `seed`, so every file has distinct content.
+    fn write_file(path: &Path, seed: u64, len: usize) -> Result<()> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        fs::write(path, data)?;
+        Ok(())
+    }
+
+    /// More files than the archiver can have in flight, so the limit always defers some of them.
+    fn many() -> usize {
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get) * 4 + 16
+    }
+
+    /// All nodes of a snapshot tree, keyed by path.
+    fn nodes<S: IndexedTree>(
+        repo: &Repository<S>,
+        snap: &SnapshotFile,
+    ) -> Result<BTreeMap<PathBuf, Node>> {
+        let mut root = Node::new_node(OsStr::new(""), NodeType::Dir, Metadata::default());
+        root.subtree = Some(snap.tree);
+        Ok(repo
+            .ls(&root, &LsOptions::default())?
+            .collect::<RusticResult<BTreeMap<_, _>>>()?)
+    }
+
+    /// All file nodes of a snapshot tree, keyed by path.
+    fn files<S: IndexedTree>(
+        repo: &Repository<S>,
+        snap: &SnapshotFile,
+    ) -> Result<BTreeMap<PathBuf, Node>> {
+        let mut nodes = nodes(repo, snap)?;
+        nodes.retain(|_, node| node.is_file());
+        Ok(nodes)
+    }
+
+    fn opts(limit: Option<u64>) -> BackupOptions {
+        BackupOptions::default()
+            .as_path(PathBuf::from("test"))
+            .max_new_data(limit.map(ByteSize))
+    }
+
+    #[rstest]
+    fn test_backup_max_new_data_converges(set_up_repo: Result<RepoOpen>) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let n = many();
+        for dir in ["a", "b/c", "d"] {
+            fs::create_dir_all(base.join(dir))?;
+        }
+        // one file larger than the limit
+        write_file(&base.join("a/big"), 0, 512 * 1024)?;
+        for i in 0..n {
+            let dir = ["a", "b", "b/c", "d"][i % 4];
+            write_file(
+                &base.join(dir).join(format!("f{i:04}")),
+                i as u64 + 1,
+                8 * 1024,
+            )?;
+        }
+        fs::create_dir(base.join("empty"))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a/big", base.join("link"))?;
+
+        let paths = PathList::from_iter(Some(base.to_path_buf()));
+        let limit = 4 * 1024;
+        let mut repo = set_up_repo?.to_indexed_ids()?;
+        let mut runs = 0;
+        let mut last_files = 0;
+        let last = loop {
+            runs += 1;
+            assert!(runs <= n + 2, "backup with limit does not converge");
+            let snap = repo.backup(&opts(Some(limit)), &paths, SnapshotFile::default())?;
+            repo = repo.to_indexed_ids()?;
+            let summary = snap.summary.clone().expect("backup sets a summary");
+            assert_eq!(summary.data_limit_reached, summary.files_deferred > 0);
+
+            // every intermediate snapshot is consistent
+            let check = repo.check(CheckOptions::default().read_data(true))?;
+            assert!(check.0.is_empty(), "check failed: {:?}", check.0);
+
+            let count = files(&repo, &snap)?.len();
+            if !summary.data_limit_reached {
+                break snap;
+            }
+            // each run makes progress
+            assert!(summary.data_added > 0);
+            assert!(count > last_files);
+            last_files = count;
+        };
+        assert!(
+            runs > 2,
+            "limit should have needed several runs, got {runs}"
+        );
+        assert_eq!(files(&repo, &last)?.len(), n + 1);
+
+        // a full backup without parent and without limit gives the same tree
+        let full = repo.backup(
+            &opts(None).parent_opts(ParentOptions::default().force(true)),
+            &paths,
+            SnapshotFile::default(),
+        )?;
+        assert_eq!(full.tree, last.tree);
+        let summary = full.summary.expect("backup sets a summary");
+        assert_eq!(summary.files_deferred, 0);
+        assert!(!summary.data_limit_reached);
+
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_backup_max_new_data_keeps_old_and_omits_new(
+        set_up_repo: Result<RepoOpen>,
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let n = many();
+        for i in 0..n {
+            write_file(&base.join(format!("f{i:04}")), i as u64 + 1, 4 * 1024)?;
+        }
+
+        let paths = PathList::from_iter(Some(base.to_path_buf()));
+        let repo = set_up_repo?.to_indexed_ids()?;
+        let first = repo.backup(&opts(None), &paths, SnapshotFile::default())?;
+        let repo = repo.to_indexed_ids()?;
+        let old = files(&repo, &first)?;
+        assert_eq!(old.len(), n);
+
+        // change all existing files (different size) and add new ones sorting after them
+        for i in 0..n {
+            write_file(&base.join(format!("f{i:04}")), 1000 + i as u64, 5 * 1024)?;
+            write_file(&base.join(format!("g{i:04}")), 2000 + i as u64, 5 * 1024)?;
+        }
+
+        let snap = repo.backup(&opts(Some(1)), &paths, SnapshotFile::default())?;
+        let repo = repo.to_indexed_ids()?;
+        let summary = snap.summary.clone().expect("backup sets a summary");
+        assert!(summary.data_limit_reached);
+        assert_eq!(snap.parent, Some(first.id));
+
+        let new = files(&repo, &snap)?;
+        let mut kept_old = 0;
+        let mut updated = 0;
+        for (path, node) in &new {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name.starts_with('f') {
+                if node == &old[path] {
+                    kept_old += 1;
+                } else {
+                    assert_eq!(node.meta.size, 5 * 1024, "{path:?} neither old nor new");
+                    updated += 1;
+                }
+            } else {
+                // new files come after all changed files, beyond what can be in flight
+                panic!("new file {path:?} should have been left out");
+            }
+        }
+        // changed files are never dropped
+        assert_eq!(kept_old + updated, n);
+        assert!(updated >= 1, "at least the first changed file is backed up");
+        assert!(
+            kept_old >= 1,
+            "the limit should have deferred changed files"
+        );
+        assert_eq!(summary.files_deferred, (kept_old + n) as u64);
+        assert_eq!(summary.files_changed, updated as u64);
+        assert_eq!(summary.files_unmodified, 0);
+
+        let check = repo.check(CheckOptions::default().read_data(true))?;
+        assert!(check.0.is_empty(), "check failed: {:?}", check.0);
+
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_backup_max_new_data_rejects_multiple_parents(
+        set_up_repo: Result<RepoOpen>,
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        write_file(&base.join("a"), 1, 1024)?;
+        let paths = PathList::from_iter(Some(base.to_path_buf()));
+
+        let repo = set_up_repo?.to_indexed_ids()?;
+        let first = repo.backup(&opts(None), &paths, SnapshotFile::default())?;
+        let repo = repo.to_indexed_ids()?;
+        write_file(&base.join("a"), 2, 2048)?;
+        let second = repo.backup(&opts(None), &paths, SnapshotFile::default())?;
+        let repo = repo.to_indexed_ids()?;
+        assert_ne!(first.tree, second.tree);
+
+        let parents =
+            ParentOptions::default().parents(vec![second.id.to_string(), first.id.to_string()]);
+
+        // with a limit, several parents are rejected before anything is backed up
+        let err = repo
+            .backup(
+                &opts(Some(1)).parent_opts(parents.clone()),
+                &paths,
+                SnapshotFile::default(),
+            )
+            .expect_err("several parents with max-new-data must fail");
+        assert!(err.to_string().contains("max-new-data"), "{err}");
+        assert_eq!(repo.get_all_snapshots()?.len(), 2);
+
+        // without a limit, several parents work as before
+        let snap = repo.backup(
+            &opts(None).parent_opts(parents),
+            &paths,
+            SnapshotFile::default(),
+        )?;
+        assert_eq!(snap.get_parents(), &[second.id, first.id]);
+        assert_eq!(snap.tree, second.tree);
+
+        // a single parent works with a limit
+        let repo = repo.to_indexed_ids()?;
+        let snap = repo.backup(
+            &opts(Some(1))
+                .parent_opts(ParentOptions::default().parents(vec![first.id.to_string()])),
+            &paths,
+            SnapshotFile::default(),
+        )?;
+        assert_eq!(snap.get_parents(), &[first.id]);
+
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_backup_max_new_data_unchanged_after_limit(set_up_repo: Result<RepoOpen>) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let n = many();
+        for i in 0..n {
+            write_file(&base.join(format!("f{i:04}")), i as u64 + 1, 4 * 1024)?;
+        }
+        let paths = PathList::from_iter(Some(base.to_path_buf()));
+        let repo = set_up_repo?.to_indexed_ids()?;
+        let _ = repo.backup(&opts(None), &paths, SnapshotFile::default())?;
+        let repo = repo.to_indexed_ids()?;
+
+        // new data before all other files, which are unchanged
+        write_file(&base.join("a_new"), 9999, 64 * 1024)?;
+        let snap = repo.backup(&opts(Some(1)), &paths, SnapshotFile::default())?;
+        let summary = snap.summary.expect("backup sets a summary");
+        assert!(summary.data_added > 0);
+        assert_eq!(summary.files_new, 1);
+        assert_eq!(summary.files_unmodified, n as u64);
+        assert_eq!(summary.files_deferred, 0);
+        assert!(!summary.data_limit_reached);
+
+        Ok(())
+    }
+
+    /// Node kind, to compare snapshot nodes with the backup source.
+    #[cfg(unix)]
+    fn kind_of_node(node: &Node) -> &'static str {
+        if node.is_dir() {
+            "dir"
+        } else if node.is_file() {
+            "file"
+        } else if node.is_symlink() {
+            "symlink"
+        } else {
+            "other"
+        }
+    }
+
+    #[cfg(unix)]
+    fn kind_of_source(path: &Path) -> Result<(&'static str, u64)> {
+        let meta = fs::symlink_metadata(path)?;
+        let kind = if meta.is_dir() {
+            "dir"
+        } else if meta.is_file() {
+            "file"
+        } else if meta.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "other"
+        };
+        Ok((kind, meta.len()))
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn test_backup_max_new_data_type_changes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+        use std::time::{Duration, SystemTime};
+
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let mut seed = 0;
+        let mut write = |rel: &str, len: usize| -> Result<()> {
+            seed += 1;
+            write_file(&base.join(rel), seed, len)
+        };
+
+        // files that never change, in several (nested) directories
+        let mut keep = Vec::new();
+        for dir in ["m/n/o", "t", "z"] {
+            fs::create_dir_all(base.join(dir))?;
+            for i in 0..5 {
+                let rel = format!("{dir}/keep{i}");
+                write(&rel, 3000)?;
+                keep.push(rel);
+            }
+        }
+        fs::create_dir_all(base.join("t/dir2file"))?;
+        write("t/dir2file/x", 1000)?;
+        write("t/deleted", 1000)?;
+        write("t/file2dir", 1000)?;
+        write("t/file2link", 1000)?;
+        write("t/mtime_only", 1000)?;
+
+        let paths = PathList::from_iter(Some(base.to_path_buf()));
+        let mut repo = set_up_repo?.to_indexed_ids()?;
+        let mut prev = repo.backup(&opts(None), &paths, SnapshotFile::default())?;
+        repo = repo.to_indexed_ids()?;
+
+        // more new data in front than the limit and than can be in flight
+        fs::create_dir(base.join("a_bulk"))?;
+        for i in 0..many() {
+            write(&format!("a_bulk/f{i:04}"), 8 * 1024)?;
+        }
+        fs::remove_dir_all(base.join("t/dir2file"))?;
+        write("t/dir2file", 1500)?;
+        fs::remove_file(base.join("t/file2dir"))?;
+        fs::create_dir(base.join("t/file2dir"))?;
+        write("t/file2dir/inner", 1500)?;
+        fs::remove_file(base.join("t/file2link"))?;
+        std::os::unix::fs::symlink("keep0", base.join("t/file2link"))?;
+        fs::remove_file(base.join("t/deleted"))?;
+        fs::File::options()
+            .write(true)
+            .open(base.join("t/mtime_only"))?
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+        _ = fs::File::create(base.join("t/new_empty"))?;
+        fs::create_dir(base.join("t/newdir"))?;
+        for i in 0..3 {
+            write(&format!("t/newdir/inner{i}"), 1500)?;
+        }
+
+        let rel = |path: &Path| -> PathBuf { path.strip_prefix("test").unwrap().to_path_buf() };
+        let mut runs = 0;
+        let last = loop {
+            runs += 1;
+            assert!(runs <= 2 * many(), "backup with limit does not converge");
+            let snap = repo.backup(&opts(Some(4 * 1024)), &paths, SnapshotFile::default())?;
+            repo = repo.to_indexed_ids()?;
+            let summary = snap.summary.clone().expect("backup sets a summary");
+            assert_eq!(snap.parent, Some(prev.id));
+
+            let check = repo.check(CheckOptions::default().read_data(true))?;
+            assert!(check.0.is_empty(), "check failed: {:?}", check.0);
+
+            let old = nodes(&repo, &prev)?;
+            let new = nodes(&repo, &snap)?;
+            for (path, node) in &new {
+                let rel = rel(path);
+                assert_ne!(rel, Path::new("t/deleted"), "deleted file in snapshot");
+                if rel.as_os_str().is_empty() {
+                    continue;
+                }
+                let (kind, size) = kind_of_source(&base.join(&rel))?;
+                let old_node = old.get(path);
+                if kind_of_node(node) == kind {
+                    if node.is_file() {
+                        assert!(
+                            node.meta.size == size || old_node == Some(node),
+                            "{rel:?} is neither the current nor the parent version"
+                        );
+                    }
+                } else {
+                    // only a deferred file may differ from the source: it is the parent version
+                    assert_eq!(old_node, Some(node), "{rel:?} has a wrong type");
+                    assert!(node.is_file(), "{rel:?} has a wrong type");
+                }
+            }
+            // unchanged files are always matched with the parent
+            for rel in &keep {
+                let path = Path::new("test").join(rel);
+                let node = new.get(&path).expect("unchanged file is kept");
+                assert_eq!(old.get(&path), Some(node), "{rel} changed");
+            }
+
+            if runs == 1 {
+                // the limit is reached within a_bulk, so all changes in t/ are deferred
+                assert!(summary.data_limit_reached);
+                let t = |name: &str| new.get(&Path::new("test/t").join(name));
+                assert_eq!(t("mtime_only"), old.get(Path::new("test/t/mtime_only")));
+                assert!(t("dir2file").is_none());
+                assert!(t("file2dir").is_some_and(Node::is_dir));
+                assert!(t("file2dir/inner").is_none());
+                assert!(t("file2link").is_some_and(Node::is_symlink));
+                assert!(t("new_empty").is_none());
+                assert!(t("newdir").is_some_and(Node::is_dir));
+                assert!(t("newdir/inner0").is_none());
+            }
+
+            prev = snap;
+            if !summary.data_limit_reached {
+                break prev;
+            }
+        };
+        assert!(runs > 1);
+
+        let full = repo.backup(
+            &opts(None).parent_opts(ParentOptions::default().force(true)),
+            &paths,
+            SnapshotFile::default(),
+        )?;
+        assert_eq!(full.tree, last.tree);
+
+        Ok(())
+    }
+}
