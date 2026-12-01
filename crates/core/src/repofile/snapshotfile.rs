@@ -253,6 +253,20 @@ pub struct SnapshotSummary {
     /// Serialized only when non-zero so existing restic/rustic snapshots stay unchanged.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub error_count: u64,
+
+    /// Number of files whose changes were not backed up because the `max-new-data` limit was
+    /// reached. Such a file either kept its version from the parent snapshot or was left out.
+    ///
+    /// Serialized only when non-zero so existing restic/rustic snapshots stay unchanged.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub files_deferred: u64,
+
+    /// Whether the `max-new-data` limit was reached and files were deferred, i.e. this snapshot
+    /// does not fully reflect the backup source.
+    ///
+    /// Serialized only when set so existing restic/rustic snapshots stay unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_limit_reached: bool,
 }
 
 // serde `skip_serializing_if` always passes a reference.
@@ -288,6 +302,8 @@ impl Default for SnapshotSummary {
             backup_duration: Default::default(),
             total_duration: Default::default(),
             error_count: Default::default(),
+            files_deferred: Default::default(),
+            data_limit_reached: Default::default(),
         }
     }
 }
@@ -1629,5 +1645,34 @@ mod tests {
 
         let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.error_count, 3);
+    }
+
+    #[test]
+    fn data_limit_fields_omitted_from_json_when_unset() {
+        let summary = SnapshotSummary::default();
+        let json = serde_json::to_value(&summary).unwrap();
+        assert!(json.get("files_deferred").is_none());
+        assert!(json.get("data_limit_reached").is_none());
+
+        // snapshots written without these fields still deserialize
+        let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.files_deferred, 0);
+        assert!(!decoded.data_limit_reached);
+    }
+
+    #[test]
+    fn data_limit_fields_serialized_when_set() {
+        let summary = SnapshotSummary {
+            files_deferred: 5,
+            data_limit_reached: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["files_deferred"], 5);
+        assert_eq!(json["data_limit_reached"], true);
+
+        let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.files_deferred, 5);
+        assert!(decoded.data_limit_reached);
     }
 }

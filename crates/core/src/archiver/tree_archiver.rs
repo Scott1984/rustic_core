@@ -140,6 +140,10 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
                 debug!("new       file: {}", filename.display());
                 self.summary.files_new += 1;
             }
+            ParentResult::Deferred => {
+                debug!("deferred  file: {}", filename.display());
+                self.summary.files_deferred += 1;
+            }
         }
         self.summary.total_files_processed += 1;
         self.summary.total_bytes_processed += size;

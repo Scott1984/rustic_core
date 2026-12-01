@@ -5,6 +5,8 @@ use log::info;
 
 use std::path::PathBuf;
 
+use bytesize::ByteSize;
+
 use path_dedot::ParseDot;
 use serde_derive::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
@@ -139,6 +141,7 @@ impl ParentOptions {
     }
 }
 
+#[serde_as]
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
 #[cfg_attr(feature = "merge", derive(conflate::Merge))]
 #[derive(Clone, Default, Debug, Deserialize, Serialize, Setters)]
@@ -174,6 +177,13 @@ pub struct BackupOptions {
     #[cfg_attr(feature = "clap", clap(long))]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::bool::overwrite_false))]
     pub dry_run: bool,
+
+    /// Maximum size of new data to add in this run. Once it is reached, remaining changed files keep
+    /// their version from the parent snapshot and new files are left out; run again to continue.
+    #[cfg_attr(feature = "clap", clap(long, value_name = "SIZE"))]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
+    pub max_new_data: Option<ByteSize>,
 
     #[cfg_attr(feature = "clap", clap(flatten))]
     #[serde(flatten)]
@@ -273,6 +283,13 @@ where
     })?;
 
     let (parent_ids, parent) = opts.parent_opts.get_parent(repo, &snap);
+    if opts.max_new_data.is_some() && parent.distinct_tree_count() > 1 {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "`max-new-data` only supports a single parent snapshot, but {count} parents are used.",
+        )
+        .attach_context("count", parent.distinct_tree_count().to_string()));
+    }
     if parent_ids.is_empty() {
         info!("using no parent");
     } else {
@@ -283,7 +300,14 @@ where
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
-    let archiver = Archiver::new(be, index, repo.config(), parent, snap)?;
+    let archiver = Archiver::new(
+        be,
+        index,
+        repo.config(),
+        parent,
+        snap,
+        opts.max_new_data.map(|size| size.as_u64()),
+    )?;
     let p = repo.progress_bytes("backing up...");
 
     archiver.archive(

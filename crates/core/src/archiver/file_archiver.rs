@@ -1,4 +1,10 @@
-use std::io::Read;
+use std::{
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use crate::{
     archiver::{
@@ -37,6 +43,8 @@ pub(crate) struct FileArchiver<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> 
     config: ConfigFile,
     /// Length and id of the chunks the chunker cuts from a run of zeros.
     zero_chunk: (usize, DataId),
+    /// Uncompressed size of the data blobs this archiver has handed to the packer.
+    new_data: Arc<AtomicU64>,
 }
 
 impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
@@ -79,7 +87,13 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
             data_packer,
             config: config.clone(),
             zero_chunk,
+            new_data: Arc::default(),
         })
+    }
+
+    /// Returns the counter of the uncompressed size of the data blobs handed to the packer.
+    pub(crate) fn new_data(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.new_data)
     }
 
     /// Processes the given item.
@@ -109,7 +123,10 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
             TreeType::NewTree(item) => TreeType::NewTree(item),
             TreeType::EndTree => TreeType::EndTree,
             TreeType::Other((path, node, (open, parent))) => {
-                let (node, filesize) = if matches!(parent, ParentResult::Matched(())) {
+                let (node, filesize) = if matches!(
+                    parent,
+                    ParentResult::Matched(()) | ParentResult::Deferred
+                ) {
                     let size = node.meta.size;
                     p.inc(size);
                     (node, size)
@@ -167,6 +184,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
             let size = chunk.len() as u64;
 
             if !self.index.has_data(&id) {
+                _ = self.new_data.fetch_add(size, Ordering::Relaxed);
                 self.data_packer.add(chunk.into(), BlobId::from(id))?;
             }
             p.inc(size);

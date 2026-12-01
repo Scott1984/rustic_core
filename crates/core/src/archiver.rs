@@ -3,18 +3,24 @@ pub(crate) mod parent;
 pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::thread::scope;
 
 use jiff::Zoned;
-use log::warn;
+use log::{info, warn};
 use pariter::IteratorExt;
 
 use crate::{
     Progress,
     archiver::{
-        file_archiver::FileArchiver, parent::Parent, tree::TreeIterator,
+        file_archiver::FileArchiver,
+        parent::Parent,
+        tree::{TreeIterator, TreeType},
         tree_archiver::TreeArchiver,
     },
     backend::{ReadSource, ReadSourceEntry, decrypt::DecryptFullBackend},
@@ -67,6 +73,47 @@ pub struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
 
     /// The `SnapshotFile` to write to.
     snap: SnapshotFile,
+
+    /// Maximum size of new data to add, see [`DataLimit`].
+    max_new_data: Option<u64>,
+}
+
+/// Tracks the limit of new data added by a backup run.
+///
+/// Once the limit is reached, the remaining changed or new files are deferred: they keep their
+/// version from the parent snapshot or are left out. Files in flight are still finished.
+struct DataLimit {
+    /// The maximum size of new data, `None` if unlimited.
+    max: Option<u64>,
+    /// Uncompressed size of the new data added so far.
+    added: Arc<AtomicU64>,
+    /// Whether files are deferred. Once set, it stays set for the rest of the run.
+    defer: bool,
+}
+
+impl DataLimit {
+    /// Returns whether files are deferred when processing the given item.
+    ///
+    /// The limit is checked before each file. Some new data must have been added, so that
+    /// each run makes progress, even with a limit of 0.
+    fn check<T>(&mut self, item: &TreeType<T, OsString>, has_parent: bool) -> bool {
+        if !self.defer
+            && let Some(max) = self.max
+            && matches!(item, TreeType::Other((_, node, _)) if node.is_file())
+        {
+            let added = self.added.load(Ordering::Relaxed);
+            if added > 0 && added >= max {
+                self.defer = true;
+                info!("new data limit reached ({added} bytes added), deferring remaining files");
+                if !has_parent {
+                    warn!(
+                        "new data limit reached without a parent snapshot; the snapshot only contains files processed so far"
+                    );
+                }
+            }
+        }
+        self.defer
+    }
 }
 
 impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
@@ -79,6 +126,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `config` - The config file.
     /// * `parent` - The parent snapshot to use.
     /// * `snap` - The `SnapshotFile` to write to.
+    /// * `max_new_data` - Once this many bytes of new data have been added, defer the remaining
+    ///   changed or new files: keep their parent version or leave them out.
     ///
     /// # Errors
     ///
@@ -90,6 +139,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         config: &ConfigFile,
         parent: Parent,
         mut snap: SnapshotFile,
+        max_new_data: Option<u64>,
     ) -> RusticResult<Self> {
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
@@ -106,6 +156,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             be,
             index,
             snap,
+            max_new_data,
         })
     }
 
@@ -146,6 +197,12 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let error_count = AtomicU64::new(0);
+        let mut data_limit = DataLimit {
+            max: self.max_new_data,
+            added: self.file_archiver.new_data(),
+            defer: false,
+        };
+        let mut files_omitted = 0;
 
         scope(|s| -> RusticResult<_> {
             // determine backup size in parallel to running backup
@@ -191,15 +248,26 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             let iter = TreeIterator::new(iter);
 
             // use parent snapshot
-            iter.filter_map(
-                |item| match self.parent.process(&self.be, self.index, item) {
-                    Ok(item) => Some(item),
+            iter.filter_map(|item| {
+                let defer = data_limit.check(&item, self.parent.tree_id().is_some());
+                let size = match &item {
+                    TreeType::Other((_, node, _)) => node.meta.size,
+                    _ => 0,
+                };
+                match self.parent.process(&self.be, self.index, item, defer) {
+                    Ok(Some(item)) => Some(item),
+                    Ok(None) => {
+                        // left out file: account for it in the progress
+                        p.inc(size);
+                        files_omitted += 1;
+                        None
+                    }
                     Err(err) => {
                         warn!("ignoring error reading parent snapshot: {err:?}");
                         None
                     }
-                },
-            )
+                }
+            })
             // archive files in parallel
             .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
             .readahead_scoped(s)
@@ -223,6 +291,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let (id, mut summary) = self.tree_archiver.finalize(self.parent.tree_id())?;
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
+        summary.files_deferred += files_omitted;
+        summary.data_limit_reached = summary.files_deferred > 0;
         self.snap.tree = id;
 
         self.indexer.write().unwrap().finalize()?;
